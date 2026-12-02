@@ -14,7 +14,87 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.2 → 0.3 upgrade steps.
+
+### Added
+
+- `RakomiAuth.verifyEmail(token:)` and `resendVerification(email:)`, with the registering-device binding
+  (PEER-01): `signUp` keeps the `signup_binding` it is answered, a resend appends the one it is answered
+  (the five newest are kept, malformed values ignored, memory only), and `verifyEmail` sends the list as
+  `signup_binding: [...]`, forgets it after a successful answer and returns `EmailVerificationResult`
+  (`alreadyVerified`, `credentialsReset` - tell the user to set a new password - and `email`).
+- RFC 8707 resource indicator: `RakomiAuthConfiguration(resources:)` sends `resource` on the browser flow's
+  authorization and token requests. It must be an absolute `https` URI without a fragment, query or user
+  information (`resource_invalid`). At most one is accepted (`resource_multiple_unsupported`): the server binds a token
+  to a single resource. With a resource, the default `audience` of access-token verification is that
+  resource in the server's canonical form.
+- RP-initiated logout (OpenID Connect RP-Initiated Logout 1.0): `signOut(endBrowserSession:)` (default
+  `true`) of a browser sign-in session revokes the refresh token, clears the local session, then opens the
+  issuer's `end_session_endpoint` in the system browser with `id_token_hint`, `client_id`,
+  `post_logout_redirect_uri` and `state`. The return address is the new
+  `RakomiAuthConfiguration.postLogoutRedirectURI`, else `redirectURI`; it must be registered on the OAuth
+  client as a post-logout redirect URI; when it is not, the server shows its own page and the sheet stays
+  open until the user closes it or `RakomiAuthConfiguration.endSessionTimeout` (default 30 s) elapses, when
+  the SDK closes it and `signOut` returns. The local session is cleared whatever the browser step's outcome.
+  `RakomiNativeAdapter` gains `dismissSystemBrowser()` (a default that does nothing, so custom adapters
+  still compile; implement it to let the timeout close your browser).
+- The ID token of the code exchange is verified (signature, `iss` = the configured issuer, `aud` containing
+  the `clientId`, `exp` present, `azp` = the `clientId` when `aud` names several parties, `sub` = the access
+  token's `sub`) and kept in the Keychain only as that logout hint; an ID token that fails verification
+  fails the sign-in (`id_token_exp_missing`, `id_token_azp_mismatch`, `id_token_sub_mismatch` or a `jwt_*`
+  error), and the refresh token the server issued with it is revoked. `completeSignIn` gains an `idToken:` parameter (default `nil`).
+- Extra authorization-request parameters: `RakomiAuthConfiguration(additionalAuthorizationParameters:)` and
+  `signInWithBrowser(additionalParameters:)` / `signIn(withProvider:additionalParameters:)` (the call's
+  value wins over the configuration's). A parameter the SDK sets itself
+  (`RakomiAuthConfiguration.reservedAuthorizationParameters`, compared case-insensitively) is refused with
+  `authorization_parameter_reserved`, at construction or before any browser opens; `audience`, `nonce` and
+  `id_token_hint` are reserved too. A name must be 1-64 letters, digits, `-`, `.`, `_` or `~`
+  (`authorization_parameter_invalid`). Names that differ only in case count as one: the call's value is sent
+  once. Every name and value the SDK appends to the authorization and end-session URLs is percent-encoded,
+  so a value containing `&` or `=` cannot add a parameter.
+
+- `RakomiAuthConfiguration.supportsPasswordSignIn` (`true` with a publishable key). `RakomiSignInForm`
+  renders its email and password fields only then; without a key it offers the browser sign-in alone.
+
+### Changed
+
+- **Breaking: `publishableKey` is optional.** `RakomiAuthConfiguration.publishableKey` is now `String?`
+  and the initializer's `publishableKey:` defaults to `nil`. An app that signs in only through the browser
+  (an OAuth client: `clientId` with PKCE) needs no publishable key. A configuration needs at least one of
+  the two (`invalidConfig` / `publishable_key_or_client_id_required`). Without a key, the first-party
+  endpoints (password, sign-up, email verification, MFA, native Apple sign-in, device code) report
+  `invalidConfig` / `publishable_key_missing` and send nothing. With a key, `X-API-Key` goes only to the
+  `apiBaseURL` origin; a discovered endpoint on another origin and a discovery document do not get it.
+- **Breaking: the browser flow follows the configured issuer.** The authorization-server metadata is read
+  from `<issuer>/.well-known/openid-configuration` (OpenID Connect Discovery 1.0 §4) of the configured
+  `issuer`, a tenant issuer such as `https://api.rakomi.com/t/<tenant>` included, instead of the API
+  host's root document; a document whose `issuer` differs is refused (`authorization_server_issuer_mismatch`).
+  The authorization response's `iss`, an error response's included (RFC 9207 §2), is compared with the
+  configured issuer (`iss_mismatch`) and is required when the server announces
+  `authorization_response_iss_parameter_supported` (`iss_missing`).
+  `AuthorizationServerMetadata` gains `endSessionEndpoint` and `authorizationResponseIssParameterSupported`.
+  A refresh whose discovery document is refused this way fails with that `invalidConfig` error (hydration
+  settles on `AuthState.error`), not as a transient network failure; the stored credential is kept.
+- **Breaking: the instance registry is keyed by `RakomiAuthConfiguration.instanceKey`**: the publishable
+  key when there is one, otherwise `<issuer>#<clientId>#<apiBaseURL>#<redirectURI>` (one trailing slash of
+  the issuer and of `apiBaseURL` dropped). `RakomiAuth.instance(for:)` takes that key. Without a publishable
+  key, the storage namespace (`tenantId`) is derived from the same value, so one client configured against
+  two deployments never shares stored credentials.
+- **Breaking: the issuer and every discovered endpoint must be https.** An `issuer` (configured or derived
+  from `apiBaseURL`) on plain http throws `issuer_must_be_https`; a discovery document naming an http
+  authorization, token, revocation or end-session endpoint is refused (`authorization_server_endpoint_insecure`).
+  The only exception is a loopback host (`localhost`, `127.x.x.x`, `::1`). An http LAN `apiBaseURL` needs an
+  explicit https `issuer`.
+
+## [0.2.0] - 2026-11-22
+
+API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.1 → 0.2 upgrade steps.
 
 ### Changed
 
@@ -35,31 +115,6 @@ API version: /v1
   the endpoint it is given.
 - `AuthorizationServerMetadata` carries the published `revocationEndpoint`.
 
-### Fixed
-
-- `signOut()` ends the server session. It posted the refresh token to
-  `/v1/auth/logout`, which authenticates with the access token instead. A first-party session now calls
-  `/v1/auth/logout` with its access token (`DPoP` and a proof when bound); a browser
-  sign-in session revokes its refresh token at the published RFC 7009
-  `revocation_endpoint` with its `client_id`. Local sign-out never waits on either.
-- **tvOS device-code sign-in no longer stops at the first pending poll.**
-  `DeviceCode` read the polling state from an `error` member, but
-  `/v1/auth/oauth/device/token` answers RFC 8628 §3.5 states as RFC 9457
-  problem+json (HTTP 400) with the state in `code`
-  (`oauth/authorization_pending`, `oauth/slow_down`, `oauth/access_denied`,
-  `oauth/expired_token`). Every pending answer ended the flow with
-  `device_token_status_400`; the SDK now reads `code`. A `slow_down` answer
-  raises the polling interval by 5 seconds (RFC 8628 §3.5) instead of
-  doubling it.
-
-## [0.2.0] - 2026-10-06
-
-API version: /v1
-
-This release contains breaking changes; see `MIGRATION.md` for the 0.1 → 0.2 upgrade steps.
-
-### Changed
-
 - **Breaking: signing keys are read from the expected issuer's own `jwks_uri`.**
   `RakomiAuthConfiguration.jwksURL` is now optional and `nil` by default: keys
   come from the issuer's discovery document (OAuth 2.0 Authorization Server
@@ -78,6 +133,21 @@ This release contains breaking changes; see `MIGRATION.md` for the 0.1 → 0.2 u
   `nil` now means "not stated"; code that read it as a `Bool` must handle `nil`.
 
 ### Fixed
+
+- `signOut()` ends the server session. It posted the refresh token to
+  `/v1/auth/logout`, which authenticates with the access token instead. A first-party session now calls
+  `/v1/auth/logout` with its access token (`DPoP` and a proof when bound); a browser
+  sign-in session revokes its refresh token at the published RFC 7009
+  `revocation_endpoint` with its `client_id`. Local sign-out never waits on either.
+- **tvOS device-code sign-in no longer stops at the first pending poll.**
+  `DeviceCode` read the polling state from an `error` member, but
+  `/v1/auth/oauth/device/token` answers RFC 8628 §3.5 states as RFC 9457
+  problem+json (HTTP 400) with the state in `code`
+  (`oauth/authorization_pending`, `oauth/slow_down`, `oauth/access_denied`,
+  `oauth/expired_token`). Every pending answer ended the flow with
+  `device_token_status_400`; the SDK now reads `code`. A `slow_down` answer
+  raises the polling interval by 5 seconds (RFC 8628 §3.5) instead of
+  doubling it.
 
 - **A temporary failure during refresh no longer signs the user out.** A server error, `429`,
   `408` or a dropped connection keeps the session, the stored refresh

@@ -1,0 +1,516 @@
+// Sign-out of a browser sign-in session ends the hosted login session too.
+//
+// The ID token of the code exchange is verified (issuer, signature, `aud` =
+// the client) and kept as the `id_token_hint` of OpenID Connect RP-Initiated
+// Logout. Sign-out revokes the refresh token, clears the local session, then
+// opens the issuer's `end_session_endpoint` in the system browser.
+
+import XCTest
+
+@testable import RakomiSDK
+
+/// Answers 200 `{}` for every request and records the URLs.
+private final class LogoutURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var jwks = Data()
+    nonisolated(unsafe) private static var seen: [URL] = []
+    nonisolated(unsafe) private static var revokeFails = false
+
+    static func reset(jwks: Data) {
+        lock.lock()
+        self.jwks = jwks
+        seen = []
+        revokeFails = false
+        lock.unlock()
+    }
+
+    /// Make every revocation request fail at the transport.
+    static func failRevocation() {
+        lock.lock()
+        revokeFails = true
+        lock.unlock()
+    }
+
+    static func requested() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return seen
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [:])
+        else { return }
+        Self.lock.lock()
+        Self.seen.append(url)
+        let body = url.path.hasSuffix("jwks.json") ? Self.jwks : Data("{}".utf8)
+        let fail = Self.revokeFails && url.path == "/oauth/revoke"
+        Self.lock.unlock()
+        if fail {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// `TestAdapter` whose clock stands at the fixture tokens' mint time.
+private actor MintTimeAdapter: RakomiNativeAdapter {
+    let inner: TestAdapter
+    let at: Date
+
+    init(at: Date, inner: TestAdapter = TestAdapter()) {
+        self.at = at
+        self.inner = inner
+    }
+
+    func storageRead(key: String) async -> String? { await inner.storageRead(key: key) }
+    func storageWrite(key: String, value: String) async -> StorageWriteResult {
+        await inner.storageWrite(key: key, value: value)
+    }
+    func storageDelete(key: String) async { await inner.storageDelete(key: key) }
+    func storageDeleteAll(prefix: String) async { await inner.storageDeleteAll(prefix: prefix) }
+    func storageHas(key: String) async -> Bool { await inner.storageHas(key: key) }
+    func userDefaultsRead(key: String) async -> String? { await inner.userDefaultsRead(key: key) }
+    func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
+    func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
+    func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult {
+        let result = await inner.launchSystemBrowser(url: url, callbackScheme: callbackScheme)
+        guard hangsBrowser else { return result }
+        // A logout page that never returns: only a dismissal ends the call.
+        return await withCheckedContinuation { pending = $0 }
+    }
+    func dismissSystemBrowser() async {
+        dismissCount += 1
+        pending?.resume(returning: .cancelled)
+        pending = nil
+    }
+    private(set) var hangsBrowser = false
+    private(set) var dismissCount = 0
+    private var pending: CheckedContinuation<BrowserAuthSessionResult, Never>?
+    func setHangsBrowser(_ value: Bool) { hangsBrowser = value }
+    func biometricAvailable() async -> Bool { true }
+    func requestBiometric(reason: String) async -> BiometricResult { .success }
+    func supportsNativePasskey() async -> Bool { false }
+    nonisolated var connectivityStream: AsyncStream<ConnectivityState> { inner.connectivityStream }
+    nonisolated var lifecycleStream: AsyncStream<AppLifecycleEvent> { inner.lifecycleStream }
+    nonisolated func now() -> Date { at }
+}
+
+private struct LogoutFixtures {
+    let happy: String
+    let audWrong: String
+    let issWrong: String
+    let expired: String
+    let issuer: String
+    let audience: String
+    let jwks: Data
+    let mintedAt: Date
+
+    static func load() throws -> LogoutFixtures {
+        let bundle = Bundle.module
+        guard
+            let url = bundle.url(forResource: "jwt_fixtures", withExtension: "json", subdirectory: "Fixtures")
+                ?? bundle.url(forResource: "Fixtures/jwt_fixtures", withExtension: "json")
+                ?? bundle.url(forResource: "jwt_fixtures", withExtension: "json")
+        else { throw MissingFixture(name: "jwt_fixtures.json") }
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let tokens = try XCTUnwrap(root["tokens"] as? [String: Any])
+        let happy = try XCTUnwrap(tokens["happy"] as? String)
+        let segments = happy.split(separator: ".")
+        var b64 = String(segments[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while b64.count % 4 != 0 { b64.append("=") }
+        let payload = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: XCTUnwrap(Data(base64Encoded: b64))) as? [String: Any]
+        )
+        return LogoutFixtures(
+            happy: happy,
+            audWrong: try XCTUnwrap(tokens["audWrong"] as? String),
+            issWrong: try XCTUnwrap(tokens["issWrong"] as? String),
+            expired: try XCTUnwrap(tokens["expired"] as? String),
+            issuer: try XCTUnwrap(root["issuer"] as? String),
+            audience: try XCTUnwrap(root["audience"] as? String),
+            jwks: try JSONSerialization.data(withJSONObject: try XCTUnwrap(root["jwks"])),
+            mintedAt: Date(timeIntervalSince1970: try XCTUnwrap(payload["iat"] as? Double) + 1)
+        )
+    }
+}
+
+final class RPInitiatedLogoutTests: XCTestCase {
+
+    private let endSession = URL(string: "https://accounts.logout.test/logout")!
+    private let postLogout = URL(string: "com.example.app://signed-out")!
+
+    private struct Harness {
+        let controller: RakomiAuthController
+        let adapter: MintTimeAdapter
+        let configuration: RakomiAuthConfiguration
+        let clientId: String
+
+        var keys: [String] {
+            [
+                StorageKeys.refreshToken(tenantId: configuration.tenantId),
+                StorageKeys.oauthClientId(tenantId: configuration.tenantId),
+                StorageKeys.idToken(tenantId: configuration.tenantId),
+            ]
+        }
+        var idTokenKey: String { StorageKeys.idToken(tenantId: configuration.tenantId) }
+    }
+
+    private func harness(
+        _ f: LogoutFixtures,
+        endSessionEndpoint: URL? = nil,
+        endSessionTimeout: TimeInterval = 30,
+        postLogoutRedirect: URL?? = .none,
+        apiBaseURL: String? = nil,
+        storage: TestAdapter = TestAdapter()
+    ) async throws -> Harness {
+        LogoutURLProtocol.reset(jwks: f.jwks)
+        // The fixture tokens name `audience` as their `aud`, so it doubles as the
+        // client id an ID token must be issued to.
+        let configuration = try RakomiAuthConfiguration(
+            redirectURI: URL(string: "com.example.app://callback")!,
+            apiBaseURL: URL(string: apiBaseURL ?? f.issuer)!,
+            issuer: URL(string: f.issuer)!,
+            jwksURL: URL(string: "https://jwks.logout.test/.well-known/jwks.json")!,
+            clientId: f.audience,
+            postLogoutRedirectURI: postLogoutRedirect ?? postLogout,
+            endSessionTimeout: endSessionTimeout,
+            audience: f.audience
+        )
+        let stub = URLSessionConfiguration.ephemeral
+        stub.protocolClasses = [LogoutURLProtocol.self]
+        let adapter = MintTimeAdapter(at: f.mintedAt, inner: storage)
+        let controller = RakomiAuthController(
+            configuration: configuration,
+            adapter: adapter,
+            jwksSession: URLSession(configuration: stub),
+            apiSession: URLSession(configuration: stub)
+        )
+        var metadata = AuthorizationServerMetadata(
+            issuer: f.issuer,
+            authorizationEndpoint: URL(string: "https://accounts.logout.test/authorize")!,
+            tokenEndpoint: URL(string: "https://api.logout.test/oauth/token")!,
+            revocationEndpoint: URL(string: "https://api.logout.test/oauth/revoke")!
+        )
+        metadata.endSessionEndpoint = endSessionEndpoint
+        await controller.seedAuthorizationServerMetadata(metadata)
+        return Harness(controller: controller, adapter: adapter, configuration: configuration, clientId: f.audience)
+    }
+
+    private func signInWithClient(_ h: Harness, _ f: LogoutFixtures, idToken: String?) async throws {
+        try await h.controller.completeSignIn(
+            accessToken: f.happy,
+            refreshToken: "rt_client",
+            expiresIn: 3600,
+            oauthClientId: h.clientId,
+            idToken: idToken
+        )
+    }
+
+    private func query(_ url: URL?) throws -> [String: String] {
+        let url = try XCTUnwrap(url, "no browser was opened")
+        var out: [String: String] = [:]
+        for item in URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+            out[item.name] = item.value
+        }
+        return out
+    }
+
+    // MARK: The ID token
+
+    func testAVerifiedIdTokenIsKeptForAClientSession() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f)
+        try await signInWithClient(h, f, idToken: f.happy)
+        let stored = await h.adapter.storageRead(key: h.idTokenKey)
+        XCTAssertEqual(stored, f.happy)
+    }
+
+    func testAnIdTokenForAnotherClientFailsTheSignIn() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f)
+        do {
+            try await signInWithClient(h, f, idToken: f.audWrong)
+            XCTFail("an ID token issued to another client must not be accepted")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.redactedMessage, "jwt_aud_mismatch")
+        }
+        for key in h.keys {
+            let value = await h.adapter.storageRead(key: key)
+            XCTAssertNil(value, key)
+        }
+    }
+
+    /// The sign-in fails with `message`, and nothing of the session is stored.
+    private func assertIdTokenRefused(
+        _ idToken: String,
+        message: String?,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    )
+        async throws
+    {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f)
+        do {
+            try await signInWithClient(h, f, idToken: idToken)
+            XCTFail("the ID token must not be accepted", file: file, line: line)
+        } catch let err as SdkError {
+            if let message {
+                XCTAssertEqual(err.redactedMessage, message, file: file, line: line)
+            } else {
+                XCTAssertTrue(err.redactedMessage.hasPrefix("jwt_"), err.redactedMessage, file: file, line: line)
+            }
+        }
+        for key in h.keys {
+            let value = await h.adapter.storageRead(key: key)
+            XCTAssertNil(value, key, file: file, line: line)
+        }
+    }
+
+    func testAnIdTokenOfAnotherIssuerFailsTheSignIn() async throws {
+        let f = try LogoutFixtures.load()
+        try await assertIdTokenRefused(f.issWrong, message: "jwt_iss_mismatch")
+    }
+
+    func testAnExpiredIdTokenFailsTheSignIn() async throws {
+        let f = try LogoutFixtures.load()
+        try await assertIdTokenRefused(f.expired, message: "jwt_exp_passed")
+    }
+
+    func testAnIdTokenWithABrokenSignatureFailsTheSignIn() async throws {
+        let f = try LogoutFixtures.load()
+        let parts = f.happy.split(separator: ".").map(String.init)
+        var signature = Array(parts[2])
+        signature[signature.count / 2] = signature[signature.count / 2] == "A" ? "B" : "A"
+        let forged = [parts[0], parts[1], String(signature)].joined(separator: ".")
+        try await assertIdTokenRefused(forged, message: "jwt_signature_invalid")
+    }
+
+    func testAnIdTokenWithAPayloadChangedAfterSigningFailsTheSignIn() async throws {
+        let f = try LogoutFixtures.load()
+        let parts = f.happy.split(separator: ".").map(String.init)
+        let other = f.audWrong.split(separator: ".").map(String.init)
+        // A validly signed header and signature over a different payload.
+        let spliced = [parts[0], other[1], parts[2]].joined(separator: ".")
+        try await assertIdTokenRefused(spliced, message: nil)
+    }
+
+    func testAFirstPartySessionKeepsNoIdToken() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f)
+        try await h.controller.completeSignIn(
+            accessToken: f.happy,
+            refreshToken: "rt_first_party",
+            expiresIn: 3600,
+            oauthClientId: nil,
+            idToken: f.happy
+        )
+        let stored = await h.adapter.storageRead(key: h.idTokenKey)
+        XCTAssertNil(stored)
+    }
+
+    // MARK: Sign-out
+
+    func testSignOutEndsTheBrowserSessionAtTheEndSessionEndpoint() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+
+        let opened = await h.adapter.inner.lastBrowserURL
+        let url = try XCTUnwrap(opened)
+        XCTAssertEqual(url.host, endSession.host)
+        XCTAssertEqual(url.path, endSession.path)
+        let q = try query(url)
+        XCTAssertEqual(q["id_token_hint"], f.happy)
+        XCTAssertEqual(q["client_id"], h.clientId)
+        XCTAssertEqual(q["post_logout_redirect_uri"], postLogout.absoluteString)
+        XCTAssertGreaterThanOrEqual(q["state"]?.count ?? 0, 43, "state must carry 256 bits")
+        XCTAssertTrue(
+            LogoutURLProtocol.requested().contains { $0.path == "/oauth/revoke" },
+            "the refresh token was not revoked"
+        )
+        // The browser stub answers `cancelled`: the local session is gone anyway.
+        for key in h.keys {
+            let value = await h.adapter.storageRead(key: key)
+            XCTAssertNil(value, key)
+        }
+        let state = await h.controller.currentState()
+        guard case .signedOut = state else { return XCTFail("expected signedOut, got \(state)") }
+    }
+
+    func testAFailedRevocationStillEndsTheLocalAndTheBrowserSession() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: f.happy)
+        LogoutURLProtocol.failRevocation()
+
+        await h.controller.signOut()
+
+        XCTAssertTrue(
+            LogoutURLProtocol.requested().contains { $0.path == "/oauth/revoke" },
+            "substrate: the revocation was attempted"
+        )
+        for key in h.keys {
+            let value = await h.adapter.storageRead(key: key)
+            XCTAssertNil(value, key)
+        }
+        let opened = await h.adapter.inner.lastBrowserURL
+        XCTAssertEqual(opened?.path, endSession.path, "the browser logout must not depend on the revocation")
+        let state = await h.controller.currentState()
+        guard case .signedOut = state else { return XCTFail("expected signedOut, got \(state)") }
+    }
+
+    func testThePostLogoutRedirectDefaultsToTheRedirectUri() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, postLogoutRedirect: .some(nil))
+        XCTAssertNil(h.configuration.postLogoutRedirectURI)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+
+        let q = try query(await h.adapter.inner.lastBrowserURL)
+        XCTAssertEqual(q["post_logout_redirect_uri"], h.configuration.redirectURI.absoluteString)
+    }
+
+    func testAnHttpsPostLogoutRedirectIsRefused() {
+        XCTAssertThrowsError(
+            try RakomiAuthConfiguration(
+                redirectURI: URL(string: "com.example.app://callback")!,
+                clientId: "client_app",
+                postLogoutRedirectURI: URL(string: "https://example.test/out")!
+            )
+        ) { error in
+            XCTAssertEqual((error as? SdkError)?.redactedMessage, "redirect_uri_scheme_forbidden")
+        }
+    }
+
+    func testSignOutWithoutEndingTheBrowserSessionOpensNoBrowser() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut(endBrowserSession: false)
+
+        let launches = await h.adapter.inner.browserLaunchCount
+        XCTAssertEqual(launches, 0)
+        let stored = await h.adapter.storageRead(key: h.idTokenKey)
+        XCTAssertNil(stored)
+    }
+
+    func testNoEndSessionEndpointMeansNoBrowser() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: nil)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+
+        let launches = await h.adapter.inner.browserLaunchCount
+        XCTAssertEqual(launches, 0)
+    }
+
+    func testAClientSessionWithoutAnIdTokenOpensNoBrowser() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: nil)
+
+        await h.controller.signOut()
+
+        let launches = await h.adapter.inner.browserLaunchCount
+        XCTAssertEqual(launches, 0, "without an id_token_hint the server cannot return to the app")
+    }
+
+    // MARK: A logout page that never returns
+
+    func testSignOutReturnsAndClosesTheSheetAfterTheTimeout() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, endSessionTimeout: 0.2)
+        try await signInWithClient(h, f, idToken: f.happy)
+        await h.adapter.setHangsBrowser(true)
+
+        let started = Date()
+        await h.controller.signOut()
+        let elapsed = Date().timeIntervalSince(started)
+
+        XCTAssertLessThan(elapsed, 5, "sign-out must not wait on a sheet that never returns")
+        let dismissed = await h.adapter.dismissCount
+        XCTAssertEqual(dismissed, 1, "the sheet left open by the logout page was not closed")
+        let state = await h.controller.currentState()
+        guard case .signedOut = state else { return XCTFail("expected signedOut, got \(state)") }
+    }
+
+    func testAReturningLogoutPageIsNotDismissed() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, endSessionTimeout: 0.2)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+        try await Task.sleep(nanoseconds: 400_000_000)
+
+        let dismissed = await h.adapter.dismissCount
+        XCTAssertEqual(dismissed, 0, "the timer must stop once the page has returned")
+    }
+
+    func testANonPositiveTimeoutIsRefused() {
+        for value in [0, -1, TimeInterval.infinity] {
+            XCTAssertThrowsError(
+                try RakomiAuthConfiguration(
+                    redirectURI: URL(string: "com.example.app://callback")!,
+                    clientId: "client_app",
+                    endSessionTimeout: value
+                )
+            ) { error in
+                XCTAssertEqual((error as? SdkError)?.redactedMessage, "end_session_timeout_invalid")
+            }
+        }
+    }
+
+    // MARK: Two instances on one device
+
+    func testTwoKeylessInstancesKeepSeparateSessions() async throws {
+        let f = try LogoutFixtures.load()
+        // One Keychain, one client, one issuer; two deployments of the API.
+        let shared = TestAdapter()
+        let prod = try await harness(f, apiBaseURL: "https://api.prod.logout.test", storage: shared)
+        let staging = try await harness(f, apiBaseURL: "https://api.staging.logout.test", storage: shared)
+        XCTAssertNotEqual(prod.configuration.tenantId, staging.configuration.tenantId)
+
+        try await signInWithClient(prod, f, idToken: f.happy)
+        try await staging.controller.completeSignIn(
+            accessToken: f.happy,
+            refreshToken: "rt_staging",
+            expiresIn: 3600,
+            oauthClientId: staging.clientId,
+            idToken: f.happy
+        )
+        let prodRefresh = await shared.storageRead(key: StorageKeys.refreshToken(tenantId: prod.configuration.tenantId))
+        let stagingRefresh = await shared.storageRead(
+            key: StorageKeys.refreshToken(tenantId: staging.configuration.tenantId)
+        )
+        XCTAssertEqual(prodRefresh, "rt_client")
+        XCTAssertEqual(stagingRefresh, "rt_staging", "the second sign-in overwrote the first one's session")
+
+        await staging.controller.signOut(endBrowserSession: false)
+
+        for key in staging.keys {
+            let value = await shared.storageRead(key: key)
+            XCTAssertNil(value, key)
+        }
+        for key in prod.keys {
+            let value = await shared.storageRead(key: key)
+            XCTAssertNotNil(value, "signing out one instance cleared the other's \(key)")
+        }
+        let prodState = await prod.controller.currentState()
+        guard case .authenticated = prodState else { return XCTFail("expected authenticated, got \(prodState)") }
+    }
+}

@@ -16,9 +16,7 @@ enum IssuerDiscovery {
     /// equal `issuer`.
     static func discoveryURLs(issuer: URL, discoveryOrigin: URL?) -> [URL] {
         let source = discoveryOrigin ?? issuer
-        guard let scheme = source.scheme, let host = source.host else { return [] }
-        var origin = "\(scheme)://\(host)"
-        if let port = source.port { origin += ":\(port)" }
+        guard let origin = origin(of: source) else { return [] }
         var path = issuer.path
         if path.hasSuffix("/") { path.removeLast() }
         return [
@@ -27,14 +25,23 @@ enum IssuerDiscovery {
         ].compactMap { $0 }
     }
 
+    /// `scheme://host[:port]` of `url`, an IPv6 literal host in brackets.
+    static func origin(of url: URL) -> String? {
+        guard let scheme = url.scheme, let host = url.host, !host.isEmpty else { return nil }
+        let authorityHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        var origin = "\(scheme)://\(authorityHost)"
+        if let port = url.port { origin += ":\(port)" }
+        return origin
+    }
+
     /// Read `jwks_uri` from a discovery document fetched for `issuer`. Its
     /// `issuer` must equal the expected one exactly (one trailing slash is the
-    /// only leniency); `jwks_uri` must be https (plain http only on localhost).
+    /// only leniency); `jwks_uri` must be https (plain http only on a loopback
+    /// host), the rule every discovered endpoint follows.
     static func extractJWKSURI(document: Data, issuer: URL) throws -> URL {
         let object = try? JSONSerialization.jsonObject(with: document) as? [String: Any]
-        let expected = issuer.absoluteString.trimmingCharacters(in: ["/"])
         guard let docIssuer = object?["issuer"] as? String,
-            docIssuer.trimmingCharacters(in: ["/"]) == expected
+            AuthorizationServerMetadata.sameIssuer(docIssuer, issuer.absoluteString)
         else {
             throw SdkError(
                 code: .networkError,
@@ -43,9 +50,7 @@ enum IssuerDiscovery {
             )
         }
         guard let raw = object?["jwks_uri"] as? String, let jwksURI = URL(string: raw),
-            let host = jwksURI.host,
-            jwksURI.scheme == "https"
-                || (jwksURI.scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
+            RakomiAuthConfiguration.isSecureOrLoopback(jwksURI)
         else {
             throw SdkError(
                 code: .networkError,

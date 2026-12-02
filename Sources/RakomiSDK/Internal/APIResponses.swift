@@ -27,6 +27,9 @@ struct APITokenResponse: Decodable {
     let tokenType: String?
     let mfaChallengeToken: String?
     let error: String?
+    /// OpenID Connect ID token; issued on the token endpoint when `openid` was
+    /// requested.
+    var idToken: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case nextStep = "next_step"
@@ -36,6 +39,7 @@ struct APITokenResponse: Decodable {
         case tokenType = "token_type"
         case mfaChallengeToken = "mfa_challenge_token"
         case error
+        case idToken = "id_token"
     }
 }
 
@@ -51,9 +55,37 @@ enum APINextStep {
 struct APIRegisterResponse: Decodable {
     let message: String
     let nextStep: String?
+    /// The registering-browser binding (64 lowercase hex; a same-shape random
+    /// decoy when no mail went out). Absent from an older API.
+    let signupBinding: String?
 
     enum CodingKeys: String, CodingKey {
         case message
         case nextStep = "next_step"
+        case signupBinding = "signup_binding"
+    }
+}
+
+/// `/v1/auth/verify-email`. Every field is optional on the wire; absent flags
+/// read as `false`.
+struct APIVerifyEmailResponse: Decodable {
+    let email: String?
+    let alreadyVerified: Bool?
+    let credentialsReset: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case email
+        case alreadyVerified = "already_verified"
+        case credentialsReset = "credentials_reset"
+    }
+}
+
+/// `/v1/auth/resend-verification` answers the binding of the link it mailed (or
+/// a decoy of the same shape when none went out).
+struct APIResendVerificationResponse: Decodable {
+    let signupBinding: String?
+
+    enum CodingKeys: String, CodingKey {
+        case signupBinding = "signup_binding"
     }
 }

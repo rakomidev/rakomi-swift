@@ -78,7 +78,7 @@ final class JWTVerifyTests: XCTestCase {
                 ?? bundle.url(forResource: "Fixtures/jwt_fixtures", withExtension: "json")
                 ?? bundle.url(forResource: "jwt_fixtures", withExtension: "json")
         else {
-            throw XCTSkip("Fixture jwt_fixtures.json not found in test bundle")
+            throw MissingFixture(name: "jwt_fixtures.json")
         }
         let data = try Data(contentsOf: url)
         return try JSONDecoder().decode(Fixtures.self, from: data)

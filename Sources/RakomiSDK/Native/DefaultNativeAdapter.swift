@@ -80,6 +80,10 @@ public actor DefaultRakomiNativeAdapter: RakomiNativeAdapter {
         return await browser.launch(url: url, callbackScheme: callbackScheme)
     }
 
+    public func dismissSystemBrowser() async {
+        browser.cancelCurrent()
+    }
+
     // MARK: - Biometric
 
     public func biometricAvailable() async -> Bool {

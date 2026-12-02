@@ -110,10 +110,8 @@ enum JWTVerifier {
         // trailing slash is the only leniency). A token without `iss` is
         // rejected — keys are bound to an issuer, so an issuer-less token has
         // no key set it could legitimately belong to.
-        let expectedIss = expectedIssuer.absoluteString
         guard let iss = payload.iss,
-            iss == expectedIss
-                || iss.trimmingCharacters(in: ["/"]) == expectedIss.trimmingCharacters(in: ["/"])
+            AuthorizationServerMetadata.sameIssuer(iss, expectedIssuer.absoluteString)
         else {
             throw SdkError(
                 code: .codeExchangeFailed,

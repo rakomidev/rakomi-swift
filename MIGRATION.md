@@ -2,7 +2,40 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
-## 0.2 → next release
+## 0.2 → 0.3
+
+Update the package requirement:
+
+```swift
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.3.0")
+```
+
+### `publishableKey` is optional
+
+`RakomiAuthConfiguration.publishableKey` is `String?`. Code that read it as a `String` unwraps it.
+A configuration needs a publishable key or a `clientId`.
+
+### The registry key is `instanceKey`
+
+`RakomiAuth.instance(for:)` takes `configuration.instanceKey`: the publishable key when there is
+one (unchanged for apps that have one), otherwise `<issuer>#<clientId>#<apiBaseURL>#<redirectURI>`.
+
+### Browser sign-in reads the configured issuer's document
+
+The endpoints come from `<issuer>/.well-known/openid-configuration`, and a document naming another
+issuer is refused. An app whose `issuer` is not the issuer its tokens carry now fails at sign-in
+instead of at token verification; set `issuer` to the issuer your OAuth client belongs to.
+
+### `signOut()` ends the hosted login session
+
+A browser sign-in session now also opens the issuer's logout page. Register `redirectURI` (or the
+new `postLogoutRedirectURI`) on the OAuth client as a post-logout redirect URI, or call
+`signOut(endBrowserSession: false)` to keep the 0.2 behaviour. Without the registration the logout
+page does not return to the app: `signOut()` waits until the user closes the sheet or
+`endSessionTimeout` (30 s by default) elapses, then closes it. A custom `RakomiNativeAdapter` should
+implement the new `dismissSystemBrowser()` so that the timeout can close its browser.
+
+## 0.1 → 0.2: sessions issued to an OAuth client
 
 ### `completeSignIn` takes a required `oauthClientId`
 

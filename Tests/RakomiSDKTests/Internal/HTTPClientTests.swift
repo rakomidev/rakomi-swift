@@ -38,11 +38,10 @@ final class HTTPClientTests: XCTestCase {
         XCTAssertEqual(err.code, .mfaStepUpRequired)
     }
 
-    /// The publishable key has to arrive in the header the API actually reads.
-    /// It used to be sent as `X-Rakomi-Publishable-Key`, a name nothing on the
-    /// server side has ever looked at, so every first-party auth call came back
-    /// 401 with `auth/missing_api_key` before the body was even considered.
-    func testPublishableKeyTravelsInTheHeaderTheAPIReads() async {
+    /// The publishable key is a per-request header (`X-API-Key`, the name the
+    /// API reads; see `OAuthClientOnlyConfigurationTests`), never a session
+    /// header that every request, to any host, would carry.
+    func testPublishableKeyIsNotASessionWideHeader() async {
         let client = HTTPClient(
             baseURL: URL(string: "https://api.example.test")!,
             publishableKey: "pk_test_header_probe"
@@ -50,9 +49,9 @@ final class HTTPClientTests: XCTestCase {
         let headers = await client.session.configuration.httpAdditionalHeaders ?? [:]
 
         // Substrate first: an empty header dictionary would satisfy the absence
-        // assertion below for the wrong reason.
+        // assertions below for the wrong reason.
         XCTAssertEqual(headers["Content-Type"] as? String, "application/json")
-        XCTAssertEqual(headers["X-API-Key"] as? String, "pk_test_header_probe")
+        XCTAssertNil(headers["X-API-Key"])
         XCTAssertNil(headers["X-Rakomi-Publishable-Key"])
     }
 

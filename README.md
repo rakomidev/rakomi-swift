@@ -65,15 +65,46 @@ struct ContentView: View {
 We issue OAuth 2.0 access tokens signed with RS256, PS256 or ES256 and a `kid`
 header; the SDK verifies them only against the keys at the issuer's own
 `jwks_uri`, read from the issuer's discovery document. Token
-lifetimes: access ~15 min, refresh ~7 days. `id_token` landing for OIDC
-relying-party scenarios is a future release — out of scope for 0.1.
+lifetimes: access ~15 min, refresh ~7 days. The `id_token` of a browser
+sign-in is verified (signature, issuer, `aud` = your `clientId`) and kept only
+as the `id_token_hint` of sign-out's RP-initiated logout.
 
 ## Tenant scope vs OAuth scopes
 
 Tenant binding lives in the JWT claims (`tenant_id`), not in OAuth `scope`
 strings. Multi-tenant clients pass their tenant via `publishableKey` on the
-SDK configuration; the API server enforces tenant isolation at the row-level
-security layer.
+SDK configuration, or via the tenant `issuer` with an OAuth client; the API
+server enforces tenant isolation at the row-level security layer.
+
+## Browser sign-in with an OAuth client (no publishable key)
+
+An app that signs in only through the hosted login needs a public OAuth client
+and the tenant's issuer, not a publishable key:
+
+```swift
+let configuration = try RakomiAuthConfiguration(
+    redirectURI: URL(string: "com.example.app://callback")!,
+    issuer: URL(string: "https://api.rakomi.com/t/<tenant-public-id>")!,
+    clientId: "<client-id>",
+    postLogoutRedirectURI: URL(string: "com.example.app://signed-out")!,
+    resources: [URL(string: "https://api.example.com")!]
+)
+```
+
+- Endpoints come from `<issuer>/.well-known/openid-configuration`; its `issuer`
+  and the authorization response's `iss` must equal the configured issuer.
+- `resources` (RFC 8707, at most one today) go on the authorization and token
+  requests; access tokens are then verified against that resource as their
+  audience.
+- `additionalAuthorizationParameters` / `signInWithBrowser(additionalParameters:)`
+  add parameters such as `prompt` or `login_hint`; the SDK's own parameters
+  cannot be set or overridden.
+- `signOut()` also ends the hosted login session (RP-initiated logout); register
+  `postLogoutRedirectURI` (or `redirectURI`) on the client as a post-logout
+  redirect URI. Without it the logout page does not return to the app, and the
+  sheet closes after `endSessionTimeout` (30 s by default).
+- Password, sign-up, MFA, native Apple sign-in and device code need a
+  publishable key and report `publishable_key_missing` without one.
 
 ## Why no third-party runtime deps
 
@@ -215,11 +246,11 @@ let start = try await RakomiAuth.shared.startDeviceAuthorization()
 ## Distribution
 
 ```
-.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.2.0")
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.3.0")
 ```
 
 Add `RakomiSDK` to your target's dependencies. Releases on this repository are tagged with bare
-SemVer (`X.Y.Z`, no prefix) — e.g. `0.2.0` — matching the `from:` version above.
+SemVer (`X.Y.Z`, no prefix) — e.g. `0.3.0` — matching the `from:` version above.
 
 ## Development
 
