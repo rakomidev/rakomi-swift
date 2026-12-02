@@ -52,11 +52,14 @@ public actor RakomiAuth {
     /// Internal — used by `RakomiProvider` to install the default instance.
     public static func _setDefault(_ instance: RakomiAuth) {
         defaultInstance = instance
-        registry[instance.configuration.publishableKey] = instance
+        registry[instance.configuration.instanceKey] = instance
     }
 
-    public static func instance(for publishableKey: String) -> RakomiAuth? {
-        return registry[publishableKey]
+    /// The installed instance registered under `instanceKey`
+    /// (`RakomiAuthConfiguration.instanceKey`: the publishable key, or
+    /// `<issuer>#<clientId>` without one).
+    public static func instance(for instanceKey: String) -> RakomiAuth? {
+        return registry[instanceKey]
     }
 
     // MARK: - Public API surface
@@ -82,21 +85,39 @@ public actor RakomiAuth {
         await controller.signUp(email: email, password: password, consent: consent)
     }
 
-    public func signOut() async {
-        await controller.signOut()
+    /// Verify the email address with the token from the verification link.
+    /// Does not sign anyone in. Throws `SdkError` on failure. When the result's
+    /// `credentialsReset` is true, tell the user to set a new password.
+    public func verifyEmail(token: String) async throws -> EmailVerificationResult {
+        try await controller.verifyEmail(token: token)
+    }
+
+    /// Ask for a new verification link; throws `SdkError` on failure.
+    public func resendVerification(email: String) async throws {
+        try await controller.resendVerification(email: email)
+    }
+
+    /// Sign out: revoke on the server, clear locally and, for a browser
+    /// sign-in session with `endBrowserSession`, end the hosted login session
+    /// (RP-initiated logout). See `RakomiAuthController.signOut(endBrowserSession:)`.
+    public func signOut(endBrowserSession: Bool = true) async {
+        await controller.signOut(endBrowserSession: endBrowserSession)
     }
 
     /// Browser sign-in with a provider hint. Requires `clientId` on the
     /// configuration; without one this reports `not_configured` rather than
     /// opening a browser on a request the server must reject.
-    public func signIn(withProvider provider: SocialProvider) async {
-        await socialAuth.signIn(provider: provider)
+    /// `additionalParameters` go on the authorization request; a reserved key
+    /// (`RakomiAuthConfiguration.reservedAuthorizationParameters`) is refused.
+    public func signIn(withProvider provider: SocialProvider, additionalParameters: [String: String] = [:]) async {
+        await socialAuth.signIn(provider: provider, additionalParameters: additionalParameters)
     }
 
     /// Browser sign-in with no provider hint — the hosted page offers whatever
-    /// the tenant has configured.
-    public func signInWithBrowser() async {
-        await socialAuth.signIn()
+    /// the tenant has configured. `additionalParameters` as for
+    /// `signIn(withProvider:additionalParameters:)`.
+    public func signInWithBrowser(additionalParameters: [String: String] = [:]) async {
+        await socialAuth.signIn(additionalParameters: additionalParameters)
     }
 
     public func verifyMfa(challengeId: String, code: String) async {

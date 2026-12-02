@@ -56,13 +56,21 @@ public struct DeviceCode: Sendable {
     public func start() async throws -> DeviceAuthorizationStart {
         let configuration = controller.configuration
         let httpClient = controller.httpClient
-        let body: [String: Any] = ["publishable_key": configuration.publishableKey]
+        guard let publishableKey = configuration.publishableKey else {
+            // The device-code endpoints identify the tenant by its publishable key.
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "publishable_key_missing"
+            )
+        }
+        let body: [String: Any] = ["publishable_key": publishableKey]
         let started = try await httpClient.post(
             path: "/v1/auth/oauth/device/authorize",
             body: body,
             as: DeviceAuthorizationStart.self
         )
-        Task { await self.poll(start: started) }
+        Task { await self.poll(start: started, publishableKey: publishableKey) }
         return started
     }
 
@@ -80,18 +88,17 @@ public struct DeviceCode: Sendable {
         }
     }
 
-    func poll(start: DeviceAuthorizationStart) async {
+    func poll(start: DeviceAuthorizationStart, publishableKey: String) async {
         var interval = TimeInterval(start.interval)
         let deadline = Date().addingTimeInterval(TimeInterval(start.expiresIn))
         let httpClient = controller.httpClient
-        let configuration = controller.configuration
 
         while Date() < deadline {
             do {
                 try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 let body: [String: Any] = [
                     "device_code": start.deviceCode,
-                    "publishable_key": configuration.publishableKey,
+                    "publishable_key": publishableKey,
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                 ]
                 let (data, http) = try await httpClient.send(

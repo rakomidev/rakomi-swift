@@ -16,7 +16,7 @@ final class ParityTests: XCTestCase {
                 ?? bundle.url(forResource: "Fixtures/\(name)", withExtension: "json")
                 ?? bundle.url(forResource: name, withExtension: "json")
         else {
-            throw XCTSkip("Fixture \(name).json not found in test bundle")
+            throw MissingFixture(name: "\(name).json")
         }
         let data = try Data(contentsOf: url)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])

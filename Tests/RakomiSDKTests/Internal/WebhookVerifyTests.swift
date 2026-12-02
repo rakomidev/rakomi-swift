@@ -44,7 +44,7 @@ final class WebhookVerifyTests: XCTestCase {
                 ?? bundle.url(forResource: "Fixtures/publisher-webhook-verify", withExtension: "json")
                 ?? bundle.url(forResource: "publisher-webhook-verify", withExtension: "json")
         else {
-            throw XCTSkip("Fixture publisher-webhook-verify.json not found in test bundle")
+            throw MissingFixture(name: "publisher-webhook-verify.json")
         }
         let data = try Data(contentsOf: url)
         return try JSONDecoder().decode(Fixture.self, from: data).vectors

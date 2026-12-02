@@ -35,12 +35,15 @@ func makeRakomiURLSession(
 actor HTTPClient {
     let session: URLSession
     let baseURL: URL
-    let publishableKey: String
+    /// `nil` when the app runs without a publishable key (browser sign-in with
+    /// an OAuth client only): the OAuth endpoints still work, the first-party
+    /// `/v1` endpoints are refused locally.
+    let publishableKey: String?
     let userAgent: String
 
     init(
         baseURL: URL,
-        publishableKey: String,
+        publishableKey: String?,
         certificateFingerprints: [String]? = nil,
         userAgent: String = rakomiUserAgent,
         session: URLSession? = nil
@@ -49,14 +52,13 @@ actor HTTPClient {
         if let session {
             self.session = session
         } else {
+            // The publishable key is set per request (`X-API-Key`), never as a
+            // session header: only requests to `baseURL`'s origin carry it.
             self.session = makeRakomiURLSession(
                 certificateFingerprints: certificateFingerprints,
                 additionalHeaders: [
                     "Content-Type": "application/json",
                     "Accept": "application/json",
-                    // The tenant-scoped publishable key travels as `X-API-Key`, the
-                    // header the API reads and the one the other Rakomi SDKs send.
-                    "X-API-Key": publishableKey,
                 ]
             )
         }
@@ -84,6 +86,30 @@ actor HTTPClient {
         return try decode(data, status: http.statusCode, as: T.self)
     }
 
+    /// GET of a public document at an ABSOLUTE url (discovery metadata). Needs
+    /// no publishable key: the document is public and may live on another host.
+    func get<T: Decodable>(url: URL, as: T.Type) async throws -> T {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            throw SdkError(
+                code: .networkError,
+                reason: .network,
+                errorMessage: "url_error_\(urlError.code.rawValue)"
+            )
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw SdkError(code: .networkError, reason: .network, errorMessage: "non_http_response")
+        }
+        return try decode(data, status: http.statusCode, as: T.self)
+    }
+
     /// Form-encoded POST to an ABSOLUTE url.
     ///
     /// RFC 6749 §4.1.3 specifies the token request as
@@ -92,10 +118,10 @@ actor HTTPClient {
     /// a whole URL and sets its own content type.
     func postForm<T: Decodable>(
         url: URL,
-        fields: [String: String],
+        pairs: [(String, String)],
         as: T.Type
     ) async throws -> T {
-        let (data, http) = try await sendForm(url: url, fields: fields)
+        let (data, http) = try await sendForm(url: url, pairs: pairs)
         return try decode(data, status: http.statusCode, as: T.self)
     }
 
@@ -107,19 +133,35 @@ actor HTTPClient {
         fields: [String: String],
         extraHeaders: [String: String]? = nil
     ) async throws -> (Data, HTTPURLResponse) {
+        try await sendForm(
+            url: url,
+            pairs: fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) },
+            extraHeaders: extraHeaders
+        )
+    }
+
+    /// Form-encoded POST of ordered pairs; a name may repeat (RFC 8707 sends
+    /// one `resource` per indicator).
+    func sendForm(
+        url: URL,
+        pairs: [(String, String)],
+        extraHeaders: [String: String]? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue(publishableKey, forHTTPHeaderField: "X-API-Key")
+        if let publishableKey, sameOrigin(url, baseURL) {
+            request.setValue(publishableKey, forHTTPHeaderField: "X-API-Key")
+        }
         if let extraHeaders {
             for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
         }
         if let traceparent = TraceContext.current {
             request.setValue(traceparent, forHTTPHeaderField: "traceparent")
         }
-        request.httpBody = Data(Self.formEncode(fields).utf8)
+        request.httpBody = Data(Self.formEncode(pairs: pairs).utf8)
 
         let data: Data
         let response: URLResponse
@@ -138,16 +180,27 @@ actor HTTPClient {
         return (data, http)
     }
 
+    /// The publishable key, though public, names this app to the Rakomi API
+    /// only: a discovered endpoint on another origin (a tenant's custom
+    /// domain) does not get it.
+    private func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        IssuerDiscovery.origin(of: a)?.lowercased() == IssuerDiscovery.origin(of: b)?.lowercased()
+    }
+
     /// `application/x-www-form-urlencoded`. Every character outside the RFC 3986
     /// unreserved set is percent-encoded, space included, which every form
     /// parser decodes; the `+`-for-space spelling is the other legal one and is
     /// not used here. Keys are sorted so the body is byte-stable and testable.
     static func formEncode(_ fields: [String: String]) -> String {
+        formEncode(pairs: fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
+    }
+
+    /// `formEncode` over ordered pairs, kept in the given order.
+    static func formEncode(pairs: [(String, String)]) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         return
-            fields
-            .sorted { $0.key < $1.key }
+            pairs
             .map { key, value in
                 let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
                 let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
@@ -185,10 +238,23 @@ actor HTTPClient {
         bearer: String?,
         extraHeaders: [String: String]? = nil
     ) async throws -> (Data, HTTPURLResponse) {
+        // Every path-addressed call is a first-party `/v1` endpoint, which
+        // identifies the tenant by its publishable key. Without one the request
+        // cannot succeed, so it is refused here with a configuration error.
+        guard publishableKey != nil else {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "publishable_key_missing"
+            )
+        }
         let url = baseURL.appendingPathComponent(path.trimmingCharacters(in: ["/"]))
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        // The tenant-scoped publishable key travels as `X-API-Key`, the header
+        // the API reads and the one the other Rakomi SDKs send.
+        request.setValue(publishableKey, forHTTPHeaderField: "X-API-Key")
         if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         if let extraHeaders {
             for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }

@@ -97,3 +97,10 @@ public actor TestAdapter: RakomiNativeAdapter {
     public func injectLifecycle(_ e: AppLifecycleEvent) { lifecycleCont.yield(e) }
     public func storageSnapshot() async -> [String: String] { await storage.snapshot() }
 }
+
+/// A test fixture absent from the test bundle. Thrown, not skipped: a missing
+/// fixture is a broken build, and a skip would report the tests as passing.
+struct MissingFixture: Error, CustomStringConvertible {
+    let name: String
+    var description: String { "Fixture \(name) not found in test bundle" }
+}

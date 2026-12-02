@@ -89,6 +89,11 @@ public protocol RakomiNativeAdapter: Sendable {
     /// / `.failed`. NEVER opens a `WKWebView` — codebase guard enforced.
     func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult
 
+    /// Close the browser session `launchSystemBrowser` opened, if one is still
+    /// showing; its pending call then returns `.cancelled`. Used when sign-out's
+    /// logout page does not return in time. The default does nothing.
+    func dismissSystemBrowser() async
+
     // MARK: - Biometric gate
 
     /// True iff the device has biometric hardware AND it is enrolled.
@@ -118,4 +123,10 @@ public protocol RakomiNativeAdapter: Sendable {
 
     /// Current wall-clock time (replaceable in tests).
     func now() -> Date
+}
+
+extension RakomiNativeAdapter {
+    /// Default: nothing to dismiss. An adapter whose browser can be closed
+    /// overrides it.
+    public func dismissSystemBrowser() async {}
 }

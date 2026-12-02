@@ -19,7 +19,13 @@ let kRakomiPlatformAudienceDefault = "https://api.rakomi.com"
 /// does NOT enforce process-global singleton semantics.
 public struct RakomiAuthConfiguration: Sendable {
     /// Tenant-scoped publishable key. Format: `pk_(test|live)_<...>`.
-    public let publishableKey: String
+    ///
+    /// Optional: an app that signs in only through the browser flow (an OAuth
+    /// client with `clientId`, PKCE) needs no publishable key. The first-party
+    /// endpoints (password, sign-up, email verification, MFA, native Apple
+    /// sign-in, device code) do, and report `invalidConfig` /
+    /// `publishable_key_missing` without it.
+    public let publishableKey: String?
 
     /// Custom URL scheme for OAuth callback. iOS/macOS/visionOS only —
     /// tvOS uses RFC 8628 device-code flow and ignores this value.
@@ -56,8 +62,50 @@ public struct RakomiAuthConfiguration: Sendable {
     /// offering an action that cannot complete.
     public let clientId: String?
 
+    /// Where the issuer returns after RP-initiated logout
+    /// (`post_logout_redirect_uri`). `nil` uses `redirectURI`. It must be
+    /// registered on the OAuth client as a post-logout redirect URI; the same
+    /// scheme rules as `redirectURI` apply.
+    public let postLogoutRedirectURI: URL?
+
+    /// How long, in seconds, sign-out waits for the issuer's logout page to
+    /// return to the app before it closes the browser sheet and returns.
+    /// Defaults to 30. The page returns at once when the post-logout redirect
+    /// URI is registered on the client; when it is not, the server shows its
+    /// own page and only this limit (or the user closing the sheet) ends the
+    /// wait. The local session is already cleared either way.
+    public let endSessionTimeout: TimeInterval
+
     /// Scopes requested on the browser flow. Defaults to `openid profile email`.
     public let scope: String
+
+    /// RFC 8707 resource indicators sent as `resource` on the browser flow's
+    /// authorization and token requests: the API the access token is for. It
+    /// must be an absolute `https` URI without a fragment, query or user
+    /// information. At most one: the
+    /// server's token endpoint binds a token to a single resource and refuses
+    /// several, so more than one is refused here rather than after the user has
+    /// signed in. With one, the default `audience` is that resource (in the
+    /// server's canonical form).
+    public let resources: [URL]
+
+    /// Extra query parameters for every authorization request of the browser
+    /// flow (for example `prompt` or `login_hint`). A parameter the SDK sets
+    /// itself (`reservedAuthorizationParameters`) is refused at construction.
+    public let additionalAuthorizationParameters: [String: String]
+
+    /// Authorization-request parameters the SDK sets itself or whose effect it
+    /// must control, which a caller can never supply or override, compared
+    /// case-insensitively. `resource` is set through `resources`, because it
+    /// decides the token's audience, and `audience` would do the same;
+    /// `request`, `request_uri` and `response_mode` would replace or redirect
+    /// the whole request; `nonce` and `id_token_hint` belong to the ID token,
+    /// which the SDK verifies itself.
+    public static let reservedAuthorizationParameters: Set<String> = [
+        "response_type", "client_id", "redirect_uri", "state", "code_challenge",
+        "code_challenge_method", "scope", "resource", "provider", "request",
+        "request_uri", "response_mode", "audience", "nonce", "id_token_hint",
+    ]
 
     /// Optional Keychain access group for app-extension / app-group sharing.
     public let keychainAccessGroup: String?
@@ -67,6 +115,10 @@ public struct RakomiAuthConfiguration: Sendable {
         guard let clientId else { return false }
         return !clientId.isEmpty
     }
+
+    /// Whether this configuration can sign in with email and password (and the
+    /// other first-party endpoints): only with a publishable key.
+    public var supportsPasswordSignIn: Bool { publishableKey != nil }
 
     /// How long, in seconds, a successful biometric prompt keeps the biometric
     /// lock open. Read only when `requireBiometricUnlock` is `true`; with the
@@ -85,12 +137,14 @@ public struct RakomiAuthConfiguration: Sendable {
     /// pinning; it never widens what is accepted.
     public let certificateFingerprints: [String]?
 
-    /// Default audience for JWT verification. Frozen to
-    /// `kRakomiPlatformAudienceDefault` (`https://api.rakomi.com`) — the
-    /// platform audience, independent of `apiBaseURL`: Rakomi user-flow
-    /// access tokens never vary `aud` with the resolved per-tenant `iss`
-    /// (confirmed server-side). Customer overrides remain supported for
-    /// multi-issuer test harnesses.
+    /// Expected `aud` of access tokens. Defaults to the single configured
+    /// resource (`resources`, canonical form: lower-case scheme and host,
+    /// default port dropped, an empty path as `/`, no trailing slash otherwise,
+    /// no query) — the audience the server binds such a token to. Without one
+    /// resource it defaults to `kRakomiPlatformAudienceDefault`
+    /// (`https://api.rakomi.com`), the platform audience, independent of
+    /// `apiBaseURL` and of the tenant issuer. Pass it explicitly when the
+    /// resource's canonical form differs from the one above.
     public let audience: String?
 
     /// Opt-in biometric lock. Defaults to `false`, which keeps the stored
@@ -116,6 +170,8 @@ public struct RakomiAuthConfiguration: Sendable {
     public let biometricPromptReason: String
 
     /// Throws on:
+    ///   - neither a `publishableKey` nor a `clientId` (`publishable_key_or_client_id_required`)
+    ///   - an empty `publishableKey` (`publishable_key_empty`)
     ///   - `redirectURI.scheme` in {http, https, javascript, data, file, vbscript, about}
     ///   - `apiBaseURL.scheme != "https"` — plain `http` is accepted only for
     ///     local development hosts (see `isAcceptableAPIBaseURL`).
@@ -123,13 +179,17 @@ public struct RakomiAuthConfiguration: Sendable {
     /// On tvOS the `redirectURI` scheme guard is relaxed because the device-code
     /// flow does not use it; pass `URL(string: "tvos://placeholder")!` if needed.
     public init(
-        publishableKey: String,
+        publishableKey: String? = nil,
         redirectURI: URL,
         apiBaseURL: URL = URL(string: "https://api.rakomi.com")!,
         issuer: URL? = nil,
         jwksURL: URL? = nil,
         clientId: String? = nil,
+        postLogoutRedirectURI: URL? = nil,
+        endSessionTimeout: TimeInterval = 30,
         scope: String = "openid profile email",
+        resources: [URL] = [],
+        additionalAuthorizationParameters: [String: String] = [:],
         keychainAccessGroup: String? = nil,
         freshAuthWindow: TimeInterval = defaultFreshAuthWindow,
         certificateFingerprints: [String]? = nil,
@@ -137,11 +197,20 @@ public struct RakomiAuthConfiguration: Sendable {
         requireBiometricUnlock: Bool = false,
         biometricPromptReason: String = defaultBiometricPromptReason
     ) throws {
-        guard !publishableKey.isEmpty else {
+        if let publishableKey, publishableKey.isEmpty {
             throw SdkError(
                 code: .invalidConfig,
                 reason: .invalidCredentials,
                 errorMessage: "publishable_key_empty"
+            )
+        }
+        // One of the two must name the app to the server: the publishable key
+        // (first-party endpoints) or the OAuth client (browser sign-in).
+        if publishableKey == nil, (clientId ?? "").isEmpty {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "publishable_key_or_client_id_required"
             )
         }
 
@@ -160,7 +229,9 @@ public struct RakomiAuthConfiguration: Sendable {
         #if os(tvOS)
         // Skip scheme guard.
         #else
-        if !Self.isAcceptableRedirectScheme(redirectURI) {
+        if !Self.isAcceptableRedirectScheme(redirectURI)
+            || postLogoutRedirectURI.map({ !Self.isAcceptableRedirectScheme($0) }) == true
+        {
             throw SdkError(
                 code: .invalidConfig,
                 reason: .oauthRedirectMismatch,
@@ -168,6 +239,44 @@ public struct RakomiAuthConfiguration: Sendable {
             )
         }
         #endif
+
+        guard endSessionTimeout > 0, endSessionTimeout.isFinite else {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "end_session_timeout_invalid"
+            )
+        }
+        // RFC 8707 §2: an absolute URI without a fragment; the server accepts
+        // https only, one per request.
+        if resources.count > 1 {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "resource_multiple_unsupported"
+            )
+        }
+        if resources.contains(where: { Self.canonicalResource($0) == nil }) {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "resource_invalid"
+            )
+        }
+        if !Self.allParameterNamesValid(additionalAuthorizationParameters) {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "authorization_parameter_invalid"
+            )
+        }
+        if Self.firstReservedParameter(in: additionalAuthorizationParameters) != nil {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "authorization_parameter_reserved"
+            )
+        }
 
         // A pin that cannot be normalised can never match, so every pinned
         // connection would fail with a mismatch — a configuration typo shown to
@@ -196,10 +305,27 @@ public struct RakomiAuthConfiguration: Sendable {
         // deriving the expectation from the host itself would reject every real
         // token a staging/dev deployment mints. See `deriveDefaultIssuer(from:)`'s
         // doc comment for the exact host classification.
-        self.issuer = issuer ?? Self.deriveDefaultIssuer(from: apiBaseURL)
+        let resolvedIssuer = issuer ?? Self.deriveDefaultIssuer(from: apiBaseURL)
+        // The issuer anchors discovery, the token endpoint and every token
+        // check: over plain http a network attacker could serve a document that
+        // names it and collect the code, the PKCE verifier and the ID token.
+        // A derived issuer obeys the same rule (an http LAN `apiBaseURL` needs an
+        // explicit https `issuer`).
+        guard Self.isSecureOrLoopback(resolvedIssuer) else {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "issuer_must_be_https"
+            )
+        }
+        self.issuer = resolvedIssuer
         self.jwksURL = jwksURL
         self.clientId = clientId
+        self.postLogoutRedirectURI = postLogoutRedirectURI
+        self.endSessionTimeout = endSessionTimeout
         self.scope = scope
+        self.resources = resources
+        self.additionalAuthorizationParameters = additionalAuthorizationParameters
         self.keychainAccessGroup = keychainAccessGroup
         self.freshAuthWindow = freshAuthWindow
         self.certificateFingerprints = certificateFingerprints
@@ -208,7 +334,15 @@ public struct RakomiAuthConfiguration: Sendable {
         // user-flow access tokens never vary `aud` with the resolved per-tenant
         // `iss` (confirmed server-side). A customer-supplied override is preserved
         // for test harnesses.
-        self.audience = audience ?? kRakomiPlatformAudienceDefault
+        // With exactly one resource the server binds the token's `aud` to it, in
+        // its canonical form.
+        if let audience {
+            self.audience = audience
+        } else if resources.count == 1, let canonical = Self.canonicalResource(resources[0]) {
+            self.audience = canonical
+        } else {
+            self.audience = kRakomiPlatformAudienceDefault
+        }
         self.requireBiometricUnlock = requireBiometricUnlock
         self.biometricPromptReason = biometricPromptReason
     }
@@ -283,6 +417,62 @@ public struct RakomiAuthConfiguration: Sendable {
 
     // MARK: - Validation helpers
 
+    /// True iff `url` is `https` with a host, or `http` on a loopback host
+    /// (`localhost`, `127.x.x.x`, `::1`) — the only exception, for local
+    /// development. Applied to the issuer and to every endpoint its discovery
+    /// document names.
+    static func isSecureOrLoopback(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        if scheme == "https" { return true }
+        guard scheme == "http" else { return false }
+        if host == "localhost" || host == "::1" || host == "[::1]" { return true }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4, octets[0] == "127" else { return false }
+        return octets.allSatisfy { octet in
+            !octet.isEmpty && octet.count <= 3 && octet.allSatisfy(\.isASCII) && Int(octet).map { $0 <= 255 } == true
+        }
+    }
+
+    /// The first key of `parameters` the SDK reserves for itself, compared
+    /// case-insensitively; `nil` when there is none.
+    static func firstReservedParameter(in parameters: [String: String]) -> String? {
+        parameters.keys.sorted().first { reservedAuthorizationParameters.contains($0.lowercased()) }
+    }
+
+    /// True iff every name is a plain parameter name: 1-64 characters of
+    /// letters, digits, `-`, `.`, `_` or `~`.
+    static func allParameterNamesValid(_ parameters: [String: String]) -> Bool {
+        parameters.keys.allSatisfy { name in
+            !name.isEmpty && name.count <= 64
+                && name.unicodeScalars.allSatisfy { scalar in
+                    scalar.isASCII
+                        && (CharacterSet.alphanumerics.contains(scalar) || "-._~".unicodeScalars.contains(scalar))
+                }
+        }
+    }
+
+    /// The canonical form the server gives a resource indicator: lower-case
+    /// scheme and host (a trailing root dot dropped), the port only when it is
+    /// not 443, the path with one trailing slash dropped (an empty path as
+    /// `/`). `nil` for anything but an absolute `https` URI with a host and no
+    /// fragment, query or user information (the server drops a query when it
+    /// binds the audience, so the token would name another value).
+    static func canonicalResource(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https", url.fragment == nil, url.query == nil,
+            url.user == nil, url.password == nil,
+            var host = url.host?.lowercased(), !host.isEmpty
+        else { return nil }
+        if host.hasSuffix(".") { host.removeLast() }
+        var authority = host
+        if let port = url.port, port != 443 { authority += ":\(port)" }
+        var path = url.path
+        if path.isEmpty { path = "/" }
+        if path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return "https://\(authority)\(path)"
+    }
+
     /// True iff `url.scheme == "https"`, OR `url` is a local-development host:
     /// the exact host `localhost`, or a 127.x / 10.x IPv4 dotted-quad. Host
     /// equality and the IPv4 form are matched strictly and fully anchored —
@@ -311,18 +501,43 @@ public struct RakomiAuthConfiguration: Sendable {
         return !banned.contains(scheme) && !scheme.isEmpty
     }
 
-    /// Tenant id derived from the publishable key. A real, dashboard-issued key never carries a
-    /// parseable tenant id, so this resolves via a stable hash of the whole key — every call site
-    /// hits that path.
+    /// The key this configuration is registered under (`RakomiAuth.instance(for:)`):
+    /// the publishable key when there is one. Without one it names every value
+    /// that decides where the session lives and whose it is:
+    /// `<issuer>#<clientId>#<apiBaseURL>#<redirectURI>` (one trailing slash of
+    /// the issuer and of `apiBaseURL` dropped), so a production and a staging
+    /// configuration of the same client never share a slot or stored
+    /// credentials. Exists in both modes.
+    public var instanceKey: String {
+        if let publishableKey { return publishableKey }
+        return [
+            Self.withoutTrailingSlash(issuer.absoluteString),
+            clientId ?? "",
+            Self.withoutTrailingSlash(apiBaseURL.absoluteString),
+            redirectURI.absoluteString,
+        ].joined(separator: "#")
+    }
+
+    private static func withoutTrailingSlash(_ value: String) -> String {
+        value.hasSuffix("/") ? String(value.dropLast()) : value
+    }
+
+    /// Storage namespace of this configuration. With a publishable key it is
+    /// derived from the key; without one, from `instanceKey` (issuer, client id,
+    /// API base URL and redirect URI), so two OAuth clients, or one client
+    /// against two deployments, never share stored credentials. A real,
+    /// dashboard-issued key never carries a parseable tenant id, so this
+    /// resolves via a stable hash on every call site.
     public var tenantId: String {
-        let parts = publishableKey.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: true)
-        if parts.count == 3, parts[0] == "pk" {
-            return String(parts[2])
+        if let publishableKey {
+            let parts = publishableKey.split(separator: "_", maxSplits: 2, omittingEmptySubsequences: true)
+            if parts.count == 3, parts[0] == "pk" {
+                return String(parts[2])
+            }
         }
-        // Fallback: SHA-256 hex prefix of the key. `String.hashValue` is
-        // randomized per process since Swift 4.2 and would fragment Keychain
-        // namespacing across launches. Use a stable digest instead.
-        let digest = PKCE.sha256(Data(publishableKey.utf8))
+        // SHA-256 hex prefix. `String.hashValue` is randomized per process since
+        // Swift 4.2 and would fragment Keychain namespacing across launches.
+        let digest = PKCE.sha256(Data(instanceKey.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 }

@@ -132,6 +132,33 @@ final class IssuerBoundKeysTests: XCTestCase {
         XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(http.utf8), issuer: issuer))
     }
 
+    func testOneTrailingSlashIsTheOnlyIssuerLeniency() throws {
+        XCTAssertTrue(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x", "https://a.example/t/x"))
+        XCTAssertTrue(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x/", "https://a.example/t/x"))
+        XCTAssertTrue(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x", "https://a.example/t/x/"))
+        XCTAssertFalse(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x//", "https://a.example/t/x"))
+        XCTAssertFalse(AuthorizationServerMetadata.sameIssuer("/https://a.example/t/x", "https://a.example/t/x"))
+        let doubled =
+            #"{"issuer":"https://auth.example.test/t/tn_abc/test//","jwks_uri":"https://keys.example.test/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(doubled.utf8), issuer: issuer)) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
+        }
+    }
+
+    func testAJwksUriOverPlainHttpIsAcceptedOnlyOnALoopbackHost() throws {
+        for loopback in ["http://localhost:3001/j", "http://127.0.0.1:3001/j", "http://[::1]:3001/j"] {
+            let doc = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"\#(loopback)"}"#
+            XCTAssertEqual(
+                try IssuerDiscovery.extractJWKSURI(document: Data(doc.utf8), issuer: issuer).absoluteString,
+                loopback
+            )
+        }
+        let lan = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"http://10.1.0.5/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(lan.utf8), issuer: issuer)) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_jwks_uri_invalid")
+        }
+    }
+
     func testDiscoveryOriginIsTheDeploymentOnlyForPlatformFamilyIssuers() {
         let base = URL(string: "http://127.0.0.1:3001")!
         XCTAssertEqual(
@@ -185,6 +212,16 @@ final class IssuerBoundKeysTests: XCTestCase {
         let (rsaPriv, rsJWK) = try makeRSAKey(kid: "k-rs", alg: "RS256")
         let token = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: nil)
         XCTAssertThrowsError(try verify(token, keys: [rsJWK])) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwt_iss_mismatch")
+        }
+    }
+
+    func testAnIssWithMoreThanOneExtraSlashIsRejected() throws {
+        let (rsaPriv, rsJWK) = try makeRSAKey(kid: "k-rs", alg: "RS256")
+        let slashed = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: issuer.absoluteString + "/")
+        XCTAssertNoThrow(try verify(slashed, keys: [rsJWK]))
+        let doubled = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: issuer.absoluteString + "//")
+        XCTAssertThrowsError(try verify(doubled, keys: [rsJWK])) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwt_iss_mismatch")
         }
     }

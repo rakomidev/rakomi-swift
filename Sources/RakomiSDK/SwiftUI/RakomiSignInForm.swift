@@ -24,13 +24,18 @@ public struct RakomiSignInForm: View {
             if let challengeId = mfaChallengeId {
                 totpSection(challengeId: challengeId)
             } else {
-                credentialsSection
-                // Rendered only when the configuration can actually start a
-                // browser sign-in. A provider button with no OAuth client behind
-                // it sends the person to an error page, which is worse than not
-                // offering the choice.
-                if env.auth?.configuration.supportsBrowserSignIn == true {
-                    socialSection
+                // Each section is rendered only when the configuration can
+                // complete it: password fields without a publishable key end in
+                // `publishable_key_missing`, and a provider button with no OAuth
+                // client behind it sends the person to an error page, both worse
+                // than not offering the choice.
+                let configuration = env.auth?.configuration
+                let password = configuration?.supportsPasswordSignIn ?? true
+                if password {
+                    credentialsSection
+                }
+                if configuration?.supportsBrowserSignIn == true {
+                    socialSection(title: password ? "Or continue with" : "Sign in")
                 }
             }
         }
@@ -77,8 +82,8 @@ public struct RakomiSignInForm: View {
         }
     }
 
-    private var socialSection: some View {
-        Section("Or continue with") {
+    private func socialSection(title: String) -> some View {
+        Section(title) {
             ForEach(SocialProvider.allCases, id: \.rawValue) { provider in
                 RakomiSignInButton(provider: provider)
             }

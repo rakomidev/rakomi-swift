@@ -6,6 +6,18 @@
 
 import Foundation
 
+/// What `verifyEmail` reports.
+public struct EmailVerificationResult: Sendable, Equatable {
+    /// The verified address, when the API names it.
+    public let email: String?
+    /// The address was verified before this call.
+    public let alreadyVerified: Bool
+    /// The verification was the first proof of the address and carried no
+    /// matching binding (another device): every credential set before it ended,
+    /// the registration password included. Tell the user to set a new password.
+    public let credentialsReset: Bool
+}
+
 public actor RakomiAuthController {
     public nonisolated let configuration: RakomiAuthConfiguration
     public nonisolated let adapter: any RakomiNativeAdapter
@@ -20,6 +32,8 @@ public actor RakomiAuthController {
     nonisolated let metadataCache: AuthorizationServerMetadataCache
 
     private var current: AuthState = .loading
+    /// The sign-up flow's registering-browser bindings; memory only.
+    private var signupBindings = SignupBindings()
     private var inFlightRefresh: Task<Session, Error>?
     private var clockSkewMs: Int = 0
     private var hydrated: Bool = false
@@ -107,7 +121,11 @@ public actor RakomiAuthController {
         self.oauthStore = OAuthStateStore(storage: storage)
         self.metadataCache = AuthorizationServerMetadataCache(
             httpClient: self.httpClient,
-            apiBaseURL: configuration.apiBaseURL
+            issuer: configuration.issuer,
+            discoveryOrigin: IssuerDiscovery.discoveryOrigin(
+                for: configuration.issuer,
+                apiBaseURL: configuration.apiBaseURL
+            )
         )
         // The JWKS fetch MUST be pinned on the same fingerprints as the API
         // calls, so the session is passed in explicitly and never left to a
@@ -268,6 +286,10 @@ public actor RakomiAuthController {
             } catch let err as SdkError where RefreshFailure.keepsSession(err) {
                 hydrationBlockedByTransientRefresh = true
                 emit(.error(err))
+            } catch let err as SdkError where err.code == .invalidConfig {
+                // A configuration the stored session cannot be refreshed under:
+                // reported as such, not as an ordinary sign-out.
+                emit(.error(err))
             } catch {
                 emit(.signedOut)
             }
@@ -412,11 +434,15 @@ public actor RakomiAuthController {
         emit(.loading)
         do {
             let body: [String: Any] = ["email": email, "password": password, "consent": consent]
-            _ = try await httpClient.post(
+            let registered = try await httpClient.post(
                 path: "/v1/auth/register",
                 body: body,
                 as: APIRegisterResponse.self
             )
+            // A new registration starts a new flow: the list starts with this
+            // answer's binding.
+            signupBindings.clear()
+            signupBindings.append(registered.signupBinding)
             emit(.signedOut)
         } catch let err as SdkError {
             emit(.error(err))
@@ -433,6 +459,47 @@ public actor RakomiAuthController {
         }
     }
 
+    /// Verify the email address with the token from the verification link.
+    ///
+    /// Sends the sign-up flow's whole binding list as `signup_binding` (omitted
+    /// when empty), so the password chosen at registration survives on the device
+    /// that registered. After any successful answer the list is forgotten.
+    /// Verification does not sign anyone in and does not change the auth state;
+    /// a failure throws `SdkError`. When `credentialsReset` is true the address
+    /// was first proven without a matching binding (another device): every
+    /// credential set before it ended, so tell the user to set a new password.
+    public func verifyEmail(token: String) async throws -> EmailVerificationResult {
+        var body: [String: Any] = ["token": token]
+        if let bindings = signupBindings.requestValue { body["signup_binding"] = bindings }
+        let answer = try await httpClient.post(
+            path: "/v1/auth/verify-email",
+            body: body,
+            as: APIVerifyEmailResponse.self
+        )
+        signupBindings.clear()
+        return EmailVerificationResult(
+            email: answer.email,
+            alreadyVerified: answer.alreadyVerified == true,
+            credentialsReset: answer.credentialsReset == true
+        )
+    }
+
+    /// Ask for a new verification link. Sends the binding list kept since
+    /// `signUp` and APPENDS the binding the answer carries (never replaces it:
+    /// a decoy cannot be told from a real one, and a resend that mailed no link
+    /// must not lose the binding of the earlier, still valid link). The list
+    /// keeps the five newest. A failure throws `SdkError`.
+    public func resendVerification(email: String) async throws {
+        var body: [String: Any] = ["email": email]
+        if let bindings = signupBindings.requestValue { body["signup_binding"] = bindings }
+        let answer = try await httpClient.post(
+            path: "/v1/auth/resend-verification",
+            body: body,
+            as: APIResendVerificationResponse.self
+        )
+        signupBindings.append(answer.signupBinding)
+    }
+
     /// Complete sign-in after acquiring tokens from any flow (password, OAuth,
     /// MFA, magic link, OTP, device-code). Verifies the access token, persists
     /// the refresh token, emits `.authenticated`.
@@ -443,11 +510,20 @@ public actor RakomiAuthController {
     /// (password, MFA, magic link, OTP, native Apple, device code). The server
     /// refreshes a client's session only at the token endpoint with that
     /// `client_id`, so a wrong value here ends the session at its first refresh.
+    ///
+    /// `idToken` is the OpenID Connect ID token of a client session. It is
+    /// verified (signature, `iss` = the configured issuer, `aud` containing
+    /// `oauthClientId`, `exp` present and in the future, `azp` = `oauthClientId`
+    /// when `aud` names more than one party, `sub` = the access token's `sub`)
+    /// and kept only as the `id_token_hint` of RP-initiated logout; it is
+    /// ignored without `oauthClientId`. When either token fails verification
+    /// the refresh token is revoked (best effort) and nothing is stored.
     public func completeSignIn(
         accessToken: String,
         refreshToken: String?,
         expiresIn: TimeInterval,
-        oauthClientId: String?
+        oauthClientId: String?,
+        idToken: String? = nil
     ) async throws {
         let now = adapter.now()
         let session = Session(
@@ -457,38 +533,63 @@ public actor RakomiAuthController {
             tenantId: configuration.tenantId
         )
 
-        let user = try await verifyAndDecodeUser(token: accessToken)
-        await persistCredential(refreshToken: refreshToken, oauthClientId: oauthClientId)
+        let user: User
+        var keptIdToken: String?
+        do {
+            let access = try await verify(token: accessToken, audience: configuration.audience, audienceRequired: false)
+            user = access.user
+            if let idToken, let oauthClientId {
+                try await verifyIdToken(idToken, clientId: oauthClientId, accessTokenSubject: access.payload.sub)
+                keptIdToken = idToken
+            }
+        } catch {
+            // The server has issued a refresh token the SDK will not keep;
+            // left alone it would stay valid server-side until it expires.
+            if let refreshToken, let oauthClientId {
+                await revokeRefreshToken(refreshToken, clientId: oauthClientId)
+            }
+            throw error
+        }
+        await persistCredential(refreshToken: refreshToken, oauthClientId: oauthClientId, idToken: keptIdToken)
         emit(.authenticated(user, session))
         eventBroadcaster.yield(.signedIn(user))
         eventBroadcaster.yield(.tokenRefreshed)
     }
 
-    /// Store the refresh token and the client marker of a new session. The marker
-    /// is written (or cleared) BEFORE the refresh token, so a stored refresh token
-    /// is never paired with another session's marker; when the marker cannot be
-    /// written the refresh token is not stored either (a client session refreshed
-    /// at `/v1/auth/refresh` is refused), and the failure is surfaced.
-    private func persistCredential(refreshToken: String?, oauthClientId: String?) async {
+    /// Store the refresh token, the client marker and the ID token of a new
+    /// session. The previous marker and ID token are cleared first. The marker
+    /// is written BEFORE the refresh token, so a stored refresh token is never
+    /// paired with another session's marker; when the marker cannot be written
+    /// the refresh token is not stored either (a client session refreshed at
+    /// `/v1/auth/refresh` is refused), and the failure is surfaced. The ID token
+    /// is written LAST and only after the others succeeded, so a failed write
+    /// never leaves an ID token beside another session's credential.
+    private func persistCredential(refreshToken: String?, oauthClientId: String?, idToken: String?) async {
         let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
         let clientKey = StorageKeys.oauthClientId(tenantId: configuration.tenantId)
+        let idTokenKey = StorageKeys.idToken(tenantId: configuration.tenantId)
         await adapter.storageDelete(key: clientKey)
-        guard let refresh = refreshToken else {
-            await adapter.storageDelete(key: refreshKey)
-            return
-        }
-        if let oauthClientId {
-            if case .failed(let err) = await adapter.storageWrite(key: clientKey, value: oauthClientId) {
-                await adapter.storageDelete(key: refreshKey)
+        await adapter.storageDelete(key: idTokenKey)
+        if let refresh = refreshToken {
+            if let oauthClientId {
+                if case .failed(let err) = await adapter.storageWrite(key: clientKey, value: oauthClientId) {
+                    await adapter.storageDelete(key: refreshKey)
+                    emit(.error(err))
+                    return
+                }
+            }
+            if case .failed(let err) = await adapter.storageWrite(key: refreshKey, value: refresh) {
+                // Surface the failure without blocking the sign-in; a storage
+                // write failure is never swallowed silently.
                 emit(.error(err))
                 return
             }
+        } else {
+            await adapter.storageDelete(key: refreshKey)
         }
-        let res = await adapter.storageWrite(key: refreshKey, value: refresh)
-        if case .failed(let err) = res {
-            // Surface the failure without blocking the sign-in; a storage
-            // write failure is never swallowed silently.
-            emit(.error(err))
+        if let idToken {
+            // Only a logout hint: a failed write costs the browser logout, not the session.
+            _ = await adapter.storageWrite(key: idTokenKey, value: idToken)
         }
     }
 
@@ -511,7 +612,8 @@ public actor RakomiAuthController {
             accessToken: accessToken,
             refreshToken: response.refreshToken,
             expiresIn: TimeInterval(expiresIn),
-            oauthClientId: oauthClientId
+            oauthClientId: oauthClientId,
+            idToken: response.idToken
         )
     }
 
@@ -732,7 +834,11 @@ public actor RakomiAuthController {
     /// Where the stored session refreshes: the token endpoint the server
     /// publishes, with the stored `client_id`, for a session issued to an OAuth
     /// client; `/v1/auth/refresh` otherwise. A metadata fetch that fails is
-    /// transient: the session and the stored credential are kept.
+    /// transient: the session and the stored credential are kept. A document
+    /// that arrived but cannot be trusted (another issuer, an insecure
+    /// endpoint) is not: retrying cannot fix it, so its `invalidConfig` error
+    /// is thrown as it is. The stored credential is kept, since the session is
+    /// not proven over, but nothing is sent to an endpoint of that document.
     private func refreshEndpoint() async throws -> RefreshEndpoint {
         let clientKey = StorageKeys.oauthClientId(tenantId: configuration.tenantId)
         guard let clientId = await adapter.storageRead(key: clientKey), !clientId.isEmpty else {
@@ -741,6 +847,8 @@ public actor RakomiAuthController {
         do {
             let metadata = try await metadataCache.metadata()
             return .tokenEndpoint(metadata.tokenEndpoint, clientId: clientId)
+        } catch let err as SdkError where Self.untrustedMetadataErrors.contains(err.errorMessage ?? "") {
+            throw err
         } catch {
             throw RefreshFailure.transientError(
                 reason: .refreshNetwork,
@@ -750,6 +858,11 @@ public actor RakomiAuthController {
             )
         }
     }
+
+    /// Discovery failures that name a document which arrived and was refused.
+    static let untrustedMetadataErrors: Set<String> = [
+        "authorization_server_issuer_mismatch", "authorization_server_endpoint_insecure",
+    ]
 
     /// Seed the authorization-server metadata cache (tests only).
     func seedAuthorizationServerMetadata(_ metadata: AuthorizationServerMetadata) async {
@@ -827,35 +940,87 @@ public actor RakomiAuthController {
     // MARK: - Sign-out
 
     /// End the session on the server (best effort, never blocking the local
-    /// sign-out), then clear it locally.
+    /// sign-out), clear it locally, then end the browser session.
     ///
     /// A session issued to an OAuth client revokes its refresh token at the
     /// published RFC 7009 revocation endpoint with its `client_id`, which ends
     /// the server session even after the access token has expired. A first-party
     /// session calls `POST /v1/auth/logout` with its access token (`DPoP` with
     /// a proof when the session is bound), the credential that route reads.
-    public func signOut() async {
+    ///
+    /// With `endBrowserSession` (the default), a client session that holds an
+    /// ID token then opens the issuer's `end_session_endpoint` (OpenID Connect
+    /// RP-Initiated Logout 1.0) in the same system browser session the sign-in
+    /// used, with `id_token_hint`, `client_id`, `post_logout_redirect_uri`
+    /// (`RakomiAuthConfiguration.postLogoutRedirectURI`, else `redirectURI`)
+    /// and a fresh `state`, so the hosted login no longer remembers the user.
+    /// The redirect URI must be registered on the client as a post-logout
+    /// redirect URI; otherwise the server does not return to the app, and the
+    /// sheet stays open until the user closes it or
+    /// `RakomiAuthConfiguration.endSessionTimeout` elapses, when the SDK closes
+    /// it and this call returns. The local session is cleared before the
+    /// browser opens, whatever the browser step's outcome.
+    public func signOut(endBrowserSession: Bool = true) async {
+        var endSession: (clientId: String, idToken: String)?
         if case .authenticated(_, let session) = current {
             let clientKey = StorageKeys.oauthClientId(tenantId: configuration.tenantId)
             if let clientId = await adapter.storageRead(key: clientKey), !clientId.isEmpty {
-                if let refresh = session.refreshToken,
-                    let metadata = try? await metadataCache.metadata(),
-                    let revocationEndpoint = metadata.revocationEndpoint
-                {
-                    _ = try? await httpClient.sendForm(
-                        url: revocationEndpoint,
-                        fields: [
-                            "token": refresh,
-                            "token_type_hint": "refresh_token",
-                            "client_id": clientId,
-                        ]
-                    )
+                if let refresh = session.refreshToken {
+                    await revokeRefreshToken(refresh, clientId: clientId)
+                }
+                if let idToken = await adapter.storageRead(
+                    key: StorageKeys.idToken(tenantId: configuration.tenantId)
+                ), !idToken.isEmpty {
+                    endSession = (clientId, idToken)
                 }
             } else {
                 await logoutFirstParty(accessToken: session.accessToken)
             }
         }
         await clearSession(reason: nil)
+        if endBrowserSession, let endSession {
+            await endBrowserLogin(clientId: endSession.clientId, idToken: endSession.idToken)
+        }
+    }
+
+    /// RP-initiated logout in the system browser. Best effort: a missing
+    /// endpoint or a cancelled sheet leaves nothing to undo, since the local
+    /// session is already gone. `state` is sent as the specification
+    /// recommends and returned by the server on the redirect.
+    private func endBrowserLogin(clientId: String, idToken: String) async {
+        guard let metadata = try? await metadataCache.metadata(),
+            let endpoint = metadata.endSessionEndpoint,
+            let stateBytes = try? secureRandomBytes(count: 32)
+        else { return }
+        let returnURI = configuration.postLogoutRedirectURI ?? configuration.redirectURI
+        let state = base64URLEncode(stateBytes)
+        let pairs: [(String, String)] = [
+            ("id_token_hint", idToken),
+            ("client_id", clientId),
+            ("post_logout_redirect_uri", returnURI.absoluteString),
+            ("state", state),
+        ]
+        guard let url = QueryEncoding.appending(pairs, to: endpoint), let scheme = returnURI.scheme else { return }
+        // The outcome changes nothing: the local session is already gone, and
+        // the returned `state` protects no further step. The wait is bounded:
+        // a logout page that never returns (an unregistered post-logout URI)
+        // is closed after `endSessionTimeout` and sign-out returns.
+        let adapter = self.adapter
+        let timeout = configuration.endSessionTimeout
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let done = ResumeOnce(continuation)
+            let timer = Task {
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                if !Task.isCancelled, done.resume(()) {
+                    await adapter.dismissSystemBrowser()
+                }
+            }
+            Task {
+                _ = await adapter.launchSystemBrowser(url: url, callbackScheme: scheme)
+                timer.cancel()
+                done.resume(())
+            }
+        }
     }
 
     private func logoutFirstParty(accessToken: String) async {
@@ -875,6 +1040,7 @@ public actor RakomiAuthController {
         let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
         await adapter.storageDelete(key: refreshKey)
         await adapter.storageDelete(key: StorageKeys.oauthClientId(tenantId: configuration.tenantId))
+        await adapter.storageDelete(key: StorageKeys.idToken(tenantId: configuration.tenantId))
         await jwksCache.invalidate()
         emit(.signedOut)
         eventBroadcaster.yield(.signedOut(reason: reason))
@@ -882,30 +1048,75 @@ public actor RakomiAuthController {
 
     // MARK: - JWT verify + user decode
 
+    /// OpenID Connect Core §3.1.3.7 checks of the code exchange's ID token,
+    /// beyond signature, `iss` and `aud`. `nonce` is not checked: the SDK sends
+    /// none (PKCE binds the code to this flow).
+    private func verifyIdToken(_ idToken: String, clientId: String, accessTokenSubject: String?) async throws {
+        let payload = try await verify(token: idToken, audience: clientId, audienceRequired: true).payload
+        func refuse(_ message: String) -> SdkError {
+            SdkError(code: .codeExchangeFailed, reason: .oauthStateMismatch, errorMessage: message)
+        }
+        guard payload.exp != nil else { throw refuse("id_token_exp_missing") }
+        if payload.aud.count > 1 {
+            guard case .string(let azp) = payload.raw["azp"], azp == clientId else {
+                throw refuse("id_token_azp_mismatch")
+            }
+        }
+        guard let sub = payload.sub, !sub.isEmpty, sub == accessTokenSubject else {
+            throw refuse("id_token_sub_mismatch")
+        }
+    }
+
+    /// RFC 7009 revocation of a refresh token, best effort: a missing endpoint
+    /// or a failed request changes nothing for the caller.
+    private func revokeRefreshToken(_ token: String, clientId: String) async {
+        guard let metadata = try? await metadataCache.metadata(),
+            let revocationEndpoint = metadata.revocationEndpoint
+        else { return }
+        _ = try? await httpClient.sendForm(
+            url: revocationEndpoint,
+            fields: ["token": token, "token_type_hint": "refresh_token", "client_id": clientId]
+        )
+    }
+
     private func verifyAndDecodeUser(token: String) async throws -> User {
+        try await verify(token: token, audience: configuration.audience, audienceRequired: false).user
+    }
+
+    /// Verify `token` against the configured issuer's keys, `iss` and
+    /// `audience`. `audienceRequired` refuses a token without `aud` (an ID
+    /// token always names its client).
+    private func verify(token: String, audience: String?, audienceRequired: Bool) async throws -> VerifiedJWT {
         let jwks = try await jwksCache.fetch(force: false)
         let now = adapter.now().addingTimeInterval(TimeInterval(clockSkewMs) / 1000)
+        let verified: VerifiedJWT
         do {
-            let verified = try JWTVerifier.verify(
+            verified = try JWTVerifier.verify(
                 token: token,
                 jwks: jwks,
                 expectedIssuer: configuration.issuer,
-                expectedAudience: configuration.audience,
+                expectedAudience: audience,
                 now: now
             )
-            return verified.user
         } catch let err as SdkError where err.errorMessage == "jwks_kid_miss" {
             // ONE retry with forced JWKS refetch.
             let fresh = try await jwksCache.fetch(force: true)
-            let verified = try JWTVerifier.verify(
+            verified = try JWTVerifier.verify(
                 token: token,
                 jwks: fresh,
                 expectedIssuer: configuration.issuer,
-                expectedAudience: configuration.audience,
+                expectedAudience: audience,
                 now: now
             )
-            return verified.user
         }
+        if audienceRequired, verified.payload.aud.isEmpty {
+            throw SdkError(
+                code: .codeExchangeFailed,
+                reason: .oauthStateMismatch,
+                errorMessage: "jwt_aud_mismatch"
+            )
+        }
+        return verified
     }
 
     private func fetchUserFromToken(_ token: String) async throws -> User {

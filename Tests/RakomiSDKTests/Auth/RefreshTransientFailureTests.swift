@@ -114,7 +114,7 @@ private struct TokenFixtures {
             let url = bundle.url(forResource: "jwt_fixtures", withExtension: "json", subdirectory: "Fixtures")
                 ?? bundle.url(forResource: "Fixtures/jwt_fixtures", withExtension: "json")
                 ?? bundle.url(forResource: "jwt_fixtures", withExtension: "json")
-        else { throw XCTSkip("Fixture jwt_fixtures.json not found in test bundle") }
+        else { throw MissingFixture(name: "jwt_fixtures.json") }
         let root = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
         )

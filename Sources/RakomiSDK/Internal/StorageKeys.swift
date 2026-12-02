@@ -39,6 +39,13 @@ public enum StorageKeys {
         return "\(storageNamespace).oauth_client_id.\(tenantId)"
     }
 
+    /// ID token of a session issued to an OAuth client:
+    /// `rakomi.v1.id_token.<tenantId>`. Kept only as the `id_token_hint` of
+    /// RP-initiated logout; written and cleared with the refresh token.
+    static func idToken(tenantId: String) -> String {
+        return "\(storageNamespace).id_token.\(tenantId)"
+    }
+
     /// Cached JWKS key: `rakomi.v1.jwks.<tenantId>[.h.<host>]`.
     ///
     /// **Per-host scoping**: `host`, when given, is appended as an additional
