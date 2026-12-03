@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:rakomi-swift-sdk-0.4.0-2026-12-03",
+  "serialNumber": "urn:uuid:rakomi-swift-sdk-0.5.0-2026-12-03",
   "version": 1,
   "metadata": {
     "timestamp": "2026-12-03T00:00:00Z",
@@ -17,17 +17,17 @@
       },
       {
         "name": "rakomi:version-caveat",
-        "value": "The release tag on this repository is the bare SemVer of the version below (for example `0.4.0`)."
+        "value": "The release tag on this repository is the bare SemVer of the version below (for example `0.5.0`)."
       }
     ],
     "component": {
       "type": "library",
-      "bom-ref": "rakomi-swift@0.4.0",
+      "bom-ref": "rakomi-swift@0.5.0",
       "name": "RakomiSDK",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "description": "Native Swift SDK for Rakomi authentication on Apple platforms (iOS, macOS, watchOS, tvOS, visionOS).",
       "licenses": [{ "license": { "id": "MIT" } }],
-      "purl": "pkg:swift/rakomidev/rakomi-swift@0.4.0",
+      "purl": "pkg:swift/rakomidev/rakomi-swift@0.5.0",
       "supplier": { "name": "CRE8EVE Sp. z o.o." }
     }
   },

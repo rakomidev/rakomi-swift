@@ -47,7 +47,7 @@ let pkceVerifierBytes: Int = 32
 let oauthStateBytes: Int = 32
 
 /// SDK version exposed to USER-AGENT and SBOM components.
-let rakomiSDKVersion: String = "0.4.0"
+let rakomiSDKVersion: String = "0.5.0"
 
 /// Storage namespace prefix. v1 is reserved for future migration.
 let storageNamespace: String = "rakomi.v1"

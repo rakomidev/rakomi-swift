@@ -14,6 +14,48 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.4 → 0.5 upgrade steps.
+
+### Added
+
+- A claimed `https` URI (RFC 8252 §7.2, e.g. `https://app.example.com/oauth/callback`) is accepted
+  as `redirectURI` and `postLogoutRedirectURI`. `ASWebAuthenticationSession` waits for it as an
+  `https` callback (host and path) on iOS 17.4, macOS 14.4 and visionOS 1.1 or later; the app hosts
+  an `apple-app-site-association` file with a `webcredentials` entry for the domain. It is the
+  recommended choice: the server reuses the user's stored consent for a claimed `https` redirect,
+  so the consent screen no longer shows at every sign-in, which it does for a private-use scheme
+  (RFC 8252 §8.6).
+- `RakomiAuthConfiguration(prefersEphemeralWebBrowserSession:)` (default `true`, like the React
+  Native SDK's `browserPreferEphemeralSession`) sets the browser sheet of sign-in and social
+  sign-in to an ephemeral `ASWebAuthenticationSession`; iOS then no longer asks "… wants to use …
+  to sign in". It was always `false`.
+
+### Changed
+
+- **Breaking:** the browser sheet is ephemeral by default: it shares no cookies with Safari, so the
+  hosted login does not remember the user between sign-ins. Pass
+  `prefersEphemeralWebBrowserSession: false` for the shared session (single sign-on with Safari,
+  with the system prompt).
+- **Breaking:** with the ephemeral session, `signOut()` opens no end-session sheet: the sheet kept
+  no login cookie, and the server ends the session when the SDK revokes the refresh token
+  (RFC 7009), as before. With `prefersEphemeralWebBrowserSession: false` it opens the end-session
+  endpoint as before.
+- **Breaking:** `RakomiNativeAdapter.launchSystemBrowser` takes `prefersEphemeral: Bool`, and
+  `BrowserSessionLauncher.launch` does too.
+
+- **Breaking:** `RakomiNativeAdapter.launchSystemBrowser(url:callbackScheme:)` is
+  `launchSystemBrowser(url:callbackURL:)`, and `BrowserSessionLauncher.launch(url:callbackScheme:)`
+  is `launch(url:callbackURL:)`: the session needs the whole redirect URI to match an `https`
+  callback. A custom adapter must adopt the new signature.
+- **Breaking:** plain `http`, an `https` URI on a loopback or `localhost` host and an `https` URI
+  with user information are refused as `redirectURI` or `postLogoutRedirectURI`
+  (`redirect_uri_scheme_forbidden`); an `https` one before iOS 17.4 / macOS 14.4 / visionOS 1.1
+  is refused with `redirect_uri_https_unsupported_os`.
+
 ## [0.4.0] - 2026-12-03
 
 API version: /v1

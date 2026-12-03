@@ -36,14 +36,15 @@ public final class BrowserSessionLauncher: NSObject, @unchecked Sendable {
         #endif
     }
 
-    public func launch(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult {
+    /// Open `url` and wait for the redirect to `callbackURL`: a claimed
+    /// `https` URI (RFC 8252 §7.2) is matched on its host and path, any other
+    /// on its private-use scheme (RFC 8252 §7.1). `prefersEphemeral` sets
+    /// `prefersEphemeralWebBrowserSession`.
+    public func launch(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
         #if canImport(AuthenticationServices) && (os(iOS) || os(macOS) || os(visionOS))
         return await withCheckedContinuation { (continuation: CheckedContinuation<BrowserAuthSessionResult, Never>) in
             let resumed = ResumeOnce(continuation)
-            let session = ASWebAuthenticationSession(
-                url: url,
-                callbackURLScheme: callbackScheme
-            ) { [weak self] callbackURL, error in
+            let completion: ASWebAuthenticationSession.CompletionHandler = { [weak self] callbackURL, error in
                 self?.clearCurrent()
                 if let callbackURL {
                     resumed.resume(.success(callbackURL: callbackURL))
@@ -63,8 +64,20 @@ public final class BrowserSessionLauncher: NSObject, @unchecked Sendable {
                     )
                 )
             }
+            guard let session = Self.makeSession(url: url, callbackURL: callbackURL, completion: completion) else {
+                resumed.resume(
+                    .failed(
+                        SdkError(
+                            code: .oauthCallbackError,
+                            reason: .oauthProviderError,
+                            errorMessage: "browser_session_callback_unsupported"
+                        )
+                    )
+                )
+                return
+            }
             session.presentationContextProvider = self.presentationContext
-            session.prefersEphemeralWebBrowserSession = false
+            session.prefersEphemeralWebBrowserSession = prefersEphemeral
             lock.lock()
             currentSession = session
             currentFinish = { resumed.resume($0) }
@@ -83,7 +96,7 @@ public final class BrowserSessionLauncher: NSObject, @unchecked Sendable {
             }
         }
         #else
-        _ = (url, callbackScheme)
+        _ = (url, callbackURL, prefersEphemeral)
         return .failed(
             SdkError(
                 code: .oauthCallbackError,
@@ -93,6 +106,36 @@ public final class BrowserSessionLauncher: NSObject, @unchecked Sendable {
         )
         #endif
     }
+
+    #if canImport(AuthenticationServices) && (os(iOS) || os(macOS) || os(visionOS))
+    /// The session for `callbackURL`: `.https(host:path:)` for a claimed
+    /// `https` URI (iOS 17.4, macOS 14.4, visionOS 1.1), the private-use
+    /// scheme otherwise. `nil` for an `https` URI on an older OS, or a URI
+    /// without a scheme or host.
+    static func makeSession(
+        url: URL,
+        callbackURL: URL,
+        completion: @escaping ASWebAuthenticationSession.CompletionHandler
+    ) -> ASWebAuthenticationSession? {
+        guard let scheme = callbackURL.scheme?.lowercased(), !scheme.isEmpty else { return nil }
+        if scheme == "https" {
+            guard let host = callbackURL.host, !host.isEmpty else { return nil }
+            if #available(iOS 17.4, macOS 14.4, visionOS 1.1, *) {
+                let path = callbackURL.path.isEmpty ? "/" : callbackURL.path
+                return ASWebAuthenticationSession(
+                    url: url,
+                    callback: .https(host: host, path: path),
+                    completionHandler: completion
+                )
+            }
+            return nil
+        }
+        if #available(iOS 17.4, macOS 14.4, visionOS 1.1, *) {
+            return ASWebAuthenticationSession(url: url, callback: .customScheme(scheme), completionHandler: completion)
+        }
+        return ASWebAuthenticationSession(url: url, callbackURLScheme: scheme, completionHandler: completion)
+    }
+    #endif
 
     private func clearCurrent() {
         lock.lock()

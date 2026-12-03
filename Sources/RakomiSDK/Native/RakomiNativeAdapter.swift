@@ -85,9 +85,14 @@ public protocol RakomiNativeAdapter: Sendable {
     // MARK: - System browser
 
     /// Launch `url` in the platform system browser (`ASWebAuthenticationSession`
-    /// on iOS/macOS/visionOS). Returns the callback URL or maps to `.cancelled`
-    /// / `.failed`. NEVER opens a `WKWebView` — codebase guard enforced.
-    func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult
+    /// on iOS/macOS/visionOS). The session ends at a redirect to `callbackURL`:
+    /// for a claimed `https` URI the session matches its host and path
+    /// (`ASWebAuthenticationSession.Callback.https`), otherwise its private-use
+    /// scheme. `prefersEphemeral` runs it as an ephemeral session (no shared
+    /// cookies, no system prompt). Returns the callback URL or maps to
+    /// `.cancelled` / `.failed`. NEVER opens a `WKWebView` — codebase guard
+    /// enforced.
+    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult
 
     /// Close the browser session `launchSystemBrowser` opened, if one is still
     /// showing; its pending call then returns `.cancelled`. Used when sign-out's

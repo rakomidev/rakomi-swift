@@ -2,7 +2,8 @@
 //
 // The system browser goes to the authorization endpoint the server PUBLISHES
 // (RFC 8414 discovery — the API host is not the host that renders the login
-// page), comes back to this app's private-use redirect scheme, and the code is
+// page), comes back to this app's redirect URI (a claimed `https` URI or a
+// private-use scheme), and the code is
 // exchanged at the published token endpoint. `ASWebAuthenticationSession`
 // intercepts the redirect; no in-app web view is involved, ever.
 
@@ -102,8 +103,11 @@ public struct SocialAuth: Sendable {
             )
         }
 
-        let scheme = configuration.redirectURI.scheme ?? "rakomi"
-        let result = await controller.adapter.launchSystemBrowser(url: authURL, callbackScheme: scheme)
+        let result = await controller.adapter.launchSystemBrowser(
+            url: authURL,
+            callbackURL: configuration.redirectURI,
+            prefersEphemeral: configuration.prefersEphemeralWebBrowserSession
+        )
         switch result {
         case .cancelled:
             throw SdkError(

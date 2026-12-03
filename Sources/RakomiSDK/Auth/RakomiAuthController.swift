@@ -1058,8 +1058,9 @@ public actor RakomiAuthController {
     /// A refresh still in flight when this runs does not store its rotated
     /// token or report `authenticated`; the tokens it got are ended best effort.
     ///
-    /// With `endBrowserSession` (the default), a client session that holds an
-    /// ID token then opens the issuer's `end_session_endpoint` (OpenID Connect
+    /// With `endBrowserSession` (the default) and
+    /// `RakomiAuthConfiguration.prefersEphemeralWebBrowserSession` off, a
+    /// client session that holds an ID token then opens the issuer's `end_session_endpoint` (OpenID Connect
     /// RP-Initiated Logout 1.0) in the same system browser session the sign-in
     /// used, with `id_token_hint`, `client_id`, `post_logout_redirect_uri`
     /// (`RakomiAuthConfiguration.postLogoutRedirectURI`, else `redirectURI`)
@@ -1068,7 +1069,9 @@ public actor RakomiAuthController {
     /// redirect URI; otherwise the server does not return to the app, and the
     /// sheet stays open until the user closes it or
     /// `RakomiAuthConfiguration.endSessionTimeout` elapses, when the SDK closes
-    /// it and this call returns.
+    /// it and this call returns. With the ephemeral browser session (the
+    /// default) no sheet opens: the browser kept no login cookie, and the
+    /// revocation of the refresh token above ends the server session.
     public func signOut(endBrowserSession: Bool = true) async {
         await endSession(reason: nil, endBrowserSession: endBrowserSession)
     }
@@ -1104,7 +1107,7 @@ public actor RakomiAuthController {
         } else if let accessToken {
             await logoutFirstParty(accessToken: accessToken)
         }
-        if endBrowserSession, let clientId, let idToken {
+        if endBrowserSession, !configuration.prefersEphemeralWebBrowserSession, let clientId, let idToken {
             await endBrowserLogin(clientId: clientId, idToken: idToken)
         }
     }
@@ -1131,7 +1134,7 @@ public actor RakomiAuthController {
             ("post_logout_redirect_uri", returnURI.absoluteString),
             ("state", state),
         ]
-        guard let url = QueryEncoding.appending(pairs, to: endpoint), let scheme = returnURI.scheme else { return }
+        guard let url = QueryEncoding.appending(pairs, to: endpoint) else { return }
         // The outcome changes nothing: the local session is already gone, and
         // the returned `state` protects no further step. The wait is bounded:
         // a logout page that never returns (an unregistered post-logout URI)
@@ -1147,7 +1150,7 @@ public actor RakomiAuthController {
                 }
             }
             Task {
-                _ = await adapter.launchSystemBrowser(url: url, callbackScheme: scheme)
+                _ = await adapter.launchSystemBrowser(url: url, callbackURL: returnURI, prefersEphemeral: false)
                 timer.cancel()
                 done.resume(())
             }

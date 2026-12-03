@@ -23,9 +23,16 @@ public struct RakomiAuthConfiguration: Sendable {
     /// `publishable_key_missing` without it.
     public let publishableKey: String?
 
-    /// OAuth callback URI in a reverse-DNS private-use scheme (RFC 8252 §7.1),
-    /// e.g. `com.example.app:/callback`. iOS/macOS/visionOS only —
-    /// tvOS uses RFC 8628 device-code flow and ignores this value.
+    /// OAuth callback URI. Either a claimed `https` URI (RFC 8252 §7.2, e.g.
+    /// `https://app.example.com/oauth/callback`) — recommended: the app proves
+    /// it owns the domain (an `apple-app-site-association` file with a
+    /// `webcredentials` entry), so the server may reuse the user's stored
+    /// consent and skip the consent screen on later sign-ins; needs iOS 17.4,
+    /// macOS 14.4 or visionOS 1.1 — or a reverse-DNS private-use scheme
+    /// (RFC 8252 §7.1, e.g. `com.example.app:/callback`), for which the server
+    /// shows the consent screen on every sign-in (RFC 8252 §8.6).
+    /// iOS/macOS/visionOS only — tvOS uses RFC 8628 device-code flow and
+    /// ignores this value.
     public let redirectURI: URL
 
     /// API base URL — defaults to `https://api.rakomi.com`. Self-managed
@@ -62,8 +69,9 @@ public struct RakomiAuthConfiguration: Sendable {
     /// Where the issuer returns after RP-initiated logout
     /// (`post_logout_redirect_uri`). `nil` uses `redirectURI`. It must be
     /// registered on the OAuth client as a post-logout redirect URI; the same
-    /// rules as `redirectURI` apply (a reverse-DNS private-use scheme such as
-    /// `com.example.app:/logout`).
+    /// rules as `redirectURI` apply (a claimed `https` URI such as
+    /// `https://app.example.com/oauth/logout`, or a reverse-DNS private-use
+    /// scheme such as `com.example.app:/logout`).
     public let postLogoutRedirectURI: URL?
 
     /// How long, in seconds, sign-out waits for the issuer's logout page to
@@ -73,6 +81,25 @@ public struct RakomiAuthConfiguration: Sendable {
     /// own page and only this limit (or the user closing the sheet) ends the
     /// wait. The local session is already cleared either way.
     public let endSessionTimeout: TimeInterval
+
+    /// Whether the browser sheet runs as an ephemeral session
+    /// (`ASWebAuthenticationSession.prefersEphemeralWebBrowserSession`).
+    /// Defaults to `true`, like `browserPreferEphemeralSession` of the React
+    /// Native SDK.
+    ///
+    /// `true`: the sheet shares no cookies with Safari and keeps none after it
+    /// closes, and iOS shows no "wants to use … to sign in" prompt. The hosted
+    /// login does not remember the user between sign-ins. Sign-out ends the
+    /// server session by revoking the refresh token (RFC 7009), which ends the
+    /// session it belongs to; it opens no end-session sheet, because an
+    /// ephemeral sheet has no login cookie to clear and the server ends a
+    /// session from the login cookie, not from `id_token_hint` alone.
+    ///
+    /// `false`: the sheet shares Safari's cookies (single sign-on with other
+    /// apps and the web), iOS asks the user before each sheet opens, and
+    /// sign-out also opens the issuer's end-session endpoint to clear the
+    /// login cookie.
+    public let prefersEphemeralWebBrowserSession: Bool
 
     /// Scopes requested on the browser flow. Defaults to `openid profile email`.
     public let scope: String
@@ -170,13 +197,17 @@ public struct RakomiAuthConfiguration: Sendable {
     /// Throws on:
     ///   - neither a `publishableKey` nor a `clientId` (`publishable_key_or_client_id_required`)
     ///   - an empty `publishableKey` (`publishable_key_empty`)
-    ///   - `redirectURI.scheme` in {http, https, javascript, data, file, vbscript, about}
+    ///   - `redirectURI.scheme` in {http, javascript, data, file, vbscript, about}, or
+    ///     an `https` URI on a loopback or `localhost` host or with user information
     ///     (`redirect_uri_scheme_forbidden`), and the same for `postLogoutRedirectURI`
+    ///   - an `https` `redirectURI` or `postLogoutRedirectURI` on an OS without
+    ///     `https` callbacks for `ASWebAuthenticationSession` (before iOS 17.4,
+    ///     macOS 14.4, visionOS 1.1) (`redirect_uri_https_unsupported_os`)
     ///   - a `redirectURI` or `postLogoutRedirectURI` the server would not register
-    ///     (`redirect_uri_not_registrable: <reason>`): the scheme must be a
-    ///     reverse-DNS name (RFC 8252 §7.1, e.g. `com.example.app:/callback`,
-    ///     never a bare `myapp:`) with a host or a path, and carry no fragment
-    ///     and no `*`
+    ///     (`redirect_uri_not_registrable: <reason>`): `https` with a host, or a
+    ///     private-use scheme that is a reverse-DNS name (RFC 8252 §7.1, e.g.
+    ///     `com.example.app:/callback`, never a bare `myapp:`) with a host or a
+    ///     path, and no fragment and no `*`
     ///   - an `issuer` that is not `https` (`http` only on loopback) (`issuer_must_be_https`)
     ///   - `apiBaseURL.scheme != "https"` — plain `http` is accepted only for
     ///     local development hosts (see `isAcceptableAPIBaseURL`).
@@ -192,6 +223,7 @@ public struct RakomiAuthConfiguration: Sendable {
         clientId: String? = nil,
         postLogoutRedirectURI: URL? = nil,
         endSessionTimeout: TimeInterval = 30,
+        prefersEphemeralWebBrowserSession: Bool = true,
         scope: String = "openid profile email",
         resources: [URL] = [],
         additionalAuthorizationParameters: [String: String] = [:],
@@ -241,6 +273,18 @@ public struct RakomiAuthConfiguration: Sendable {
                 code: .invalidConfig,
                 reason: .oauthRedirectMismatch,
                 errorMessage: "redirect_uri_scheme_forbidden"
+            )
+        }
+        // A claimed `https` callback needs `ASWebAuthenticationSession.Callback`
+        // (iOS 17.4); before it the sheet cannot intercept the redirect and
+        // sign-in would never return.
+        if ([redirectURI] + (postLogoutRedirectURI.map { [$0] } ?? [])).contains(where: Self.isHTTPS),
+            !Self.supportsHTTPSCallback
+        {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .oauthRedirectMismatch,
+                errorMessage: "redirect_uri_https_unsupported_os"
             )
         }
         // The shape the server requires to register the URI on the client
@@ -328,6 +372,7 @@ public struct RakomiAuthConfiguration: Sendable {
         self.clientId = clientId
         self.postLogoutRedirectURI = postLogoutRedirectURI
         self.endSessionTimeout = endSessionTimeout
+        self.prefersEphemeralWebBrowserSession = prefersEphemeralWebBrowserSession
         self.scope = scope
         self.resources = resources
         self.additionalAuthorizationParameters = additionalAuthorizationParameters
@@ -428,14 +473,44 @@ public struct RakomiAuthConfiguration: Sendable {
         return ipv4.firstMatch(in: host, options: [], range: range) != nil
     }
 
-    /// Accepted redirect URI schemes: anything BUT
-    /// `http`, `https`, `javascript`, `data`, `file`, `vbscript`, `about`.
+    /// Accepted native redirect URIs: a claimed `https` URI (RFC 8252 §7.2)
+    /// on a host that is not loopback or `localhost` and without user
+    /// information, or any scheme BUT `http`, `javascript`, `data`, `file`,
+    /// `vbscript`, `about` (the reverse-DNS private-use rule is
+    /// `RedirectURIShape`'s). A native app never receives a plain `http`
+    /// redirect, and a loopback `https` host is no domain an app can claim.
     static func isAcceptableRedirectScheme(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
+        if scheme == "https" {
+            guard let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil
+            else { return false }
+            return !isLoopbackHost(host)
+        }
         let banned: Set<String> = [
-            "http", "https", "javascript", "data", "file", "vbscript", "about",
+            "http", "javascript", "data", "file", "vbscript", "about",
         ]
-        return !banned.contains(scheme) && !scheme.isEmpty
+        return !banned.contains(scheme)
+    }
+
+    /// True iff `url` is a claimed `https` callback.
+    static func isHTTPS(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https"
+    }
+
+    /// True iff `ASWebAuthenticationSession` can intercept an `https`
+    /// redirect on this OS (`ASWebAuthenticationSession.Callback.https`).
+    static var supportsHTTPSCallback: Bool {
+        if #available(iOS 17.4, macOS 14.4, visionOS 1.1, watchOS 10.4, tvOS 17.4, *) { return true }
+        return false
+    }
+
+    /// `localhost` (or a name below it), an IPv4 `127.x.x.x` address or `::1`.
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        let bare = host.hasSuffix(".") ? String(host.dropLast()) : host
+        if bare == "localhost" || bare.hasSuffix(".localhost") { return true }
+        if bare == "::1" || bare == "[::1]" { return true }
+        let octets = bare.split(separator: ".", omittingEmptySubsequences: false)
+        return octets.count == 4 && octets[0] == "127" && octets.allSatisfy { Int($0) != nil }
     }
 
     /// The key this configuration is registered under (`RakomiAuth.instance(for:)`):

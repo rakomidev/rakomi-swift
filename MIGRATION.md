@@ -2,6 +2,31 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.4 → 0.5
+
+Update the package requirement to `from: "0.5.0"`.
+
+### Claimed `https` redirect URIs
+
+`redirectURI` and `postLogoutRedirectURI` may be a claimed `https` URI (RFC 8252 §7.2) on iOS 17.4,
+macOS 14.4 or visionOS 1.1 and later. Register the exact URI on the OAuth client, and serve
+`https://<your domain>/.well-known/apple-app-site-association` with a `webcredentials` entry naming
+your app (`<Team ID>.<bundle id>`), plus the matching Associated Domains entitlement
+(`webcredentials:<your domain>`). A private-use scheme keeps working.
+
+### Ephemeral browser session by default
+
+`prefersEphemeralWebBrowserSession` defaults to `true`: no cookies shared with Safari, no system
+"wants to use … to sign in" prompt, and `signOut()` opens no end-session sheet (it revokes the
+refresh token, which ends the server session). To keep single sign-on with Safari, pass
+`prefersEphemeralWebBrowserSession: false`.
+
+### Custom native adapters
+
+`RakomiNativeAdapter.launchSystemBrowser(url:callbackScheme:)` is now
+`launchSystemBrowser(url:callbackURL:prefersEphemeral:)`; it receives the whole redirect URI and
+the session mode.
+
 ## 0.3 → 0.4
 
 Update the package requirement to `from: "0.4.0"`.

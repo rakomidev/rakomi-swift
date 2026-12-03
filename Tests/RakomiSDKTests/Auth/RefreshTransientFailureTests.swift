@@ -73,8 +73,8 @@ private actor ClockedAdapter: RakomiNativeAdapter {
     func userDefaultsRead(key: String) async -> String? { await inner.userDefaultsRead(key: key) }
     func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
     func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
-    func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult {
-        await inner.launchSystemBrowser(url: url, callbackScheme: callbackScheme)
+    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
+        await inner.launchSystemBrowser(url: url, callbackURL: callbackURL, prefersEphemeral: prefersEphemeral)
     }
     func biometricAvailable() async -> Bool { await inner.biometricAvailable() }
     func requestBiometric(reason: String) async -> BiometricResult { await inner.requestBiometric(reason: reason) }
