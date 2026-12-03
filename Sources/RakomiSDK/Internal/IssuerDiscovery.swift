@@ -99,12 +99,22 @@ enum IssuerDiscovery {
         )
     }
 
-    /// Where to fetch `issuer`'s discovery document from. A platform-family
-    /// issuer is served by whichever deployment the client is configured for
-    /// (`apiBaseURL`), because every platform deployment mints the same
-    /// platform-family issuer; any other issuer is its own origin (`nil`).
+    /// Where to fetch `issuer`'s discovery document from. The issuer is always
+    /// the configured one; this only picks the host that serves its document.
+    /// A platform-hosted issuer (`rakomi.com` or a subdomain, or a local
+    /// development host) is served by whichever deployment the client is
+    /// configured for (`apiBaseURL`); any other issuer is its own origin
+    /// (`nil`). The document's `issuer` must still equal the configured one.
     static func discoveryOrigin(for issuer: URL, apiBaseURL: URL) -> URL? {
         guard let host = issuer.host else { return nil }
-        return RakomiAuthConfiguration.isPlatformHost(host) ? apiBaseURL : nil
+        return isPlatformHost(host) ? apiBaseURL : nil
+    }
+
+    /// True iff `host` is `rakomi.com` or a subdomain of it (matched on a DNS
+    /// label boundary, never a substring), or a local development host.
+    static func isPlatformHost(_ host: String) -> Bool {
+        let h = host.lowercased()
+        if h == "localhost" || h == "127.0.0.1" || h == "::1" { return true }
+        return h == "rakomi.com" || h.hasSuffix(".rakomi.com")
     }
 }

@@ -6,12 +6,8 @@
 
 import Foundation
 
-/// Default expected `iss`/`aud` when a caller derives neither from its own
-/// configuration. Mirrors `rakomi_flutter`'s `kRakomiPlatformIssuerDefault`/
-/// `kRakomiPlatformAudienceDefault` and `@rakomi/react-native`'s
-/// `RAKOMI_PLATFORM_ISSUER_DEFAULT`/`RAKOMI_PLATFORM_AUDIENCE_DEFAULT`
-/// (`packages/react-native/src/internal/token-runtime.ts`).
-let kRakomiPlatformIssuerDefault = URL(string: "https://api.rakomi.com")!
+/// Default expected `aud` when the configuration names no resource and no
+/// explicit `audience`. The issuer has no default: it is always configured.
 let kRakomiPlatformAudienceDefault = "https://api.rakomi.com"
 
 /// Top-level configuration for `RakomiAuth`. Multiple instances are
@@ -27,7 +23,8 @@ public struct RakomiAuthConfiguration: Sendable {
     /// `publishable_key_missing` without it.
     public let publishableKey: String?
 
-    /// Custom URL scheme for OAuth callback. iOS/macOS/visionOS only —
+    /// OAuth callback URI in a reverse-DNS private-use scheme (RFC 8252 §7.1),
+    /// e.g. `com.example.app:/callback`. iOS/macOS/visionOS only —
     /// tvOS uses RFC 8628 device-code flow and ignores this value.
     public let redirectURI: URL
 
@@ -35,14 +32,14 @@ public struct RakomiAuthConfiguration: Sendable {
     /// + on-prem deployments override this.
     public let apiBaseURL: URL
 
-    /// JWT issuer claim. Defaults to a value DERIVED from `apiBaseURL` (see
-    /// `deriveDefaultIssuer(from:)`) — a tenant that has bound its own custom
-    /// domain as its issuer host is issued tokens whose `iss` is that host
-    /// (RFC 8414 §3.3), not a shared platform constant. A PLATFORM host
-    /// (`isPlatformHost(_:)` — `rakomi.com`/any subdomain of it, or a
-    /// local-dev host) always degrades to the frozen platform constant
-    /// instead, since the server's issuer identity is frozen there in every
-    /// environment. Multi-issuer test harnesses override it explicitly.
+    /// The exact `iss` of the environment this app signs in to, for example
+    /// `https://api.rakomi.com/t/<tenant public id>` (or the tenant's bound
+    /// custom domain). Required: there is no default and it is never derived
+    /// from `apiBaseURL`. Authorization-server metadata, signing keys (the
+    /// `jwks_uri` of this issuer's discovery document), the RFC 9207 `iss`
+    /// check and every token check are anchored on it, so a token issued for
+    /// another tenant or environment is refused. It must be `https` (`http` is
+    /// accepted only on a loopback host).
     public let issuer: URL
 
     /// Override where signing keys are read from. `nil` (the default) reads
@@ -65,7 +62,8 @@ public struct RakomiAuthConfiguration: Sendable {
     /// Where the issuer returns after RP-initiated logout
     /// (`post_logout_redirect_uri`). `nil` uses `redirectURI`. It must be
     /// registered on the OAuth client as a post-logout redirect URI; the same
-    /// scheme rules as `redirectURI` apply.
+    /// rules as `redirectURI` apply (a reverse-DNS private-use scheme such as
+    /// `com.example.app:/logout`).
     public let postLogoutRedirectURI: URL?
 
     /// How long, in seconds, sign-out waits for the issuer's logout page to
@@ -173,6 +171,13 @@ public struct RakomiAuthConfiguration: Sendable {
     ///   - neither a `publishableKey` nor a `clientId` (`publishable_key_or_client_id_required`)
     ///   - an empty `publishableKey` (`publishable_key_empty`)
     ///   - `redirectURI.scheme` in {http, https, javascript, data, file, vbscript, about}
+    ///     (`redirect_uri_scheme_forbidden`), and the same for `postLogoutRedirectURI`
+    ///   - a `redirectURI` or `postLogoutRedirectURI` the server would not register
+    ///     (`redirect_uri_not_registrable: <reason>`): the scheme must be a
+    ///     reverse-DNS name (RFC 8252 §7.1, e.g. `com.example.app:/callback`,
+    ///     never a bare `myapp:`) with a host or a path, and carry no fragment
+    ///     and no `*`
+    ///   - an `issuer` that is not `https` (`http` only on loopback) (`issuer_must_be_https`)
     ///   - `apiBaseURL.scheme != "https"` — plain `http` is accepted only for
     ///     local development hosts (see `isAcceptableAPIBaseURL`).
     ///
@@ -182,7 +187,7 @@ public struct RakomiAuthConfiguration: Sendable {
         publishableKey: String? = nil,
         redirectURI: URL,
         apiBaseURL: URL = URL(string: "https://api.rakomi.com")!,
-        issuer: URL? = nil,
+        issuer: URL,
         jwksURL: URL? = nil,
         clientId: String? = nil,
         postLogoutRedirectURI: URL? = nil,
@@ -237,6 +242,19 @@ public struct RakomiAuthConfiguration: Sendable {
                 reason: .oauthRedirectMismatch,
                 errorMessage: "redirect_uri_scheme_forbidden"
             )
+        }
+        // The shape the server requires to register the URI on the client
+        // (RFC 8252 §7.1 reverse-DNS scheme with a path, no fragment, no
+        // wildcard). A bare `myapp:` scheme would leave sign-in or sign-out
+        // on a server error page; refuse it here with the reason.
+        for uri in [redirectURI] + (postLogoutRedirectURI.map { [$0] } ?? []) {
+            if let reason = RedirectURIShape.error(for: uri.absoluteString) {
+                throw SdkError(
+                    code: .invalidConfig,
+                    reason: .oauthRedirectMismatch,
+                    errorMessage: "redirect_uri_not_registrable: \(reason)"
+                )
+            }
         }
         #endif
 
@@ -295,30 +313,17 @@ public struct RakomiAuthConfiguration: Sendable {
         self.publishableKey = publishableKey
         self.redirectURI = redirectURI
         self.apiBaseURL = apiBaseURL
-        // Default expected `iss` is DERIVED from `apiBaseURL`, not unconditionally
-        // hardcoded to the platform constant: a tenant that has bound its own custom
-        // domain as its issuer host is issued tokens whose `iss` is that host (RFC
-        // 8414 §3.3) — a custom domain is NOT routing-only. A PLATFORM host
-        // (`isPlatformHost(_:)`), by contrast, always expects the frozen platform
-        // constant regardless of which platform host `apiBaseURL` names — the
-        // server's own issuer identity is frozen there in every environment, so
-        // deriving the expectation from the host itself would reject every real
-        // token a staging/dev deployment mints. See `deriveDefaultIssuer(from:)`'s
-        // doc comment for the exact host classification.
-        let resolvedIssuer = issuer ?? Self.deriveDefaultIssuer(from: apiBaseURL)
         // The issuer anchors discovery, the token endpoint and every token
         // check: over plain http a network attacker could serve a document that
         // names it and collect the code, the PKCE verifier and the ID token.
-        // A derived issuer obeys the same rule (an http LAN `apiBaseURL` needs an
-        // explicit https `issuer`).
-        guard Self.isSecureOrLoopback(resolvedIssuer) else {
+        guard Self.isSecureOrLoopback(issuer) else {
             throw SdkError(
                 code: .invalidConfig,
                 reason: .notConfigured,
                 errorMessage: "issuer_must_be_https"
             )
         }
-        self.issuer = resolvedIssuer
+        self.issuer = issuer
         self.jwksURL = jwksURL
         self.clientId = clientId
         self.postLogoutRedirectURI = postLogoutRedirectURI
@@ -345,74 +350,6 @@ public struct RakomiAuthConfiguration: Sendable {
         }
         self.requireBiometricUnlock = requireBiometricUnlock
         self.biometricPromptReason = biometricPromptReason
-    }
-
-    // MARK: - Issuer derivation
-
-    /// True iff `host` is a PLATFORM host — the server's own JWT issuer
-    /// identity is FROZEN to `kRakomiPlatformIssuerDefault` in every
-    /// environment (dev, staging, prod alike), so any base URL resolving to
-    /// one of these hosts MUST expect the frozen constant, never a value
-    /// derived from the host itself.
-    ///
-    /// - `rakomi.com` or any subdomain of it (`api.rakomi.com`,
-    ///   `accounts.rakomi.com`, an environment-qualified `api.` subdomain, …)
-    ///   — matched on a DNS LABEL boundary
-    ///   (`host == "rakomi.com" || host.hasSuffix(".rakomi.com")`), NEVER by
-    ///   substring: `evilrakomi.com` and `rakomi.com.evil.net` must both be
-    ///   REJECTED as platform hosts (see the should-FAIL tests).
-    /// - `localhost` / `127.0.0.1` / `::1` — the local dev API also mints
-    ///   under the same frozen issuer identity.
-    ///
-    /// `host` is compared lowercase — defensive, since `URL.host` already
-    /// lowercases, but this function must not assume that stays true forever.
-    static func isPlatformHost(_ host: String) -> Bool {
-        let h = host.lowercased()
-        if h == "localhost" || h == "127.0.0.1" || h == "::1" { return true }
-        return h == "rakomi.com" || h.hasSuffix(".rakomi.com")
-    }
-
-    /// Derive the default expected `iss` for offline verification from
-    /// [apiBaseURL] — the value this configuration was constructed with.
-    ///
-    /// **A PLATFORM host** ([isPlatformHost]) always expects
-    /// [kRakomiPlatformIssuerDefault] — the server's issuer identity is
-    /// frozen there regardless of which platform host the app happens to be
-    /// pointed at, so deriving the expectation from the host itself would
-    /// reject every real token a staging/dev deployment mints.
-    ///
-    /// **Any other host** (a tenant's bound custom domain) expects
-    /// `baseURL` itself; the derived value strips query/fragment and a
-    /// trailing slash so `https://host/env` and `https://host/env/` compare
-    /// equal — the ONE leniency this comparison allows, never a
-    /// prefix/suffix match. Falls back to [kRakomiPlatformIssuerDefault]
-    /// when `baseURL` carries no scheme or host — construction never throws
-    /// on this path since `apiBaseURL` was already validated by
-    /// `isAcceptableAPIBaseURL` above. Mirrors `rakomi_flutter`'s
-    /// `deriveDefaultIssuer` and `@rakomi/react-native`'s
-    /// `deriveDefaultIssuer`
-    /// (`packages/react-native/src/internal/token-runtime.ts`).
-    static func deriveDefaultIssuer(from baseURL: URL) -> URL {
-        guard let scheme = baseURL.scheme, let host = baseURL.host, !host.isEmpty else {
-            return kRakomiPlatformIssuerDefault
-        }
-        if isPlatformHost(host) {
-            return kRakomiPlatformIssuerDefault
-        }
-        var authority = host
-        if let port = baseURL.port {
-            authority += ":\(port)"
-        }
-        var path = baseURL.path
-        if path.count > 1, path.hasSuffix("/") {
-            path.removeLast()
-        } else if path == "/" {
-            path = ""
-        }
-        guard let derived = URL(string: "\(scheme)://\(authority)\(path)") else {
-            return kRakomiPlatformIssuerDefault
-        }
-        return derived
     }
 
     // MARK: - Validation helpers

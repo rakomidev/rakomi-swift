@@ -26,7 +26,9 @@ struct DemoApp: App {
             ContentView()
                 .rakomi(configuration: try! RakomiAuthConfiguration(
                     publishableKey: "pk_test_acme",
-                    redirectURI: URL(string: "myapp://callback")!
+                    redirectURI: URL(string: "com.example.myapp://callback")!,
+                    // The exact `iss` of your environment: https://api.rakomi.com/t/tn_…
+                    issuer: URL(string: "https://api.rakomi.com/t/tn_…")!
                 ))
         }
     }
@@ -75,6 +77,15 @@ Tenant binding lives in the JWT claims (`tenant_id`), not in OAuth `scope`
 strings. Multi-tenant clients pass their tenant via `publishableKey` on the
 SDK configuration, or via the tenant `issuer` with an OAuth client; the API
 server enforces tenant isolation at the row-level security layer.
+
+## The issuer
+
+`issuer` is required and has no default. It is the exact `iss` of the environment
+whose tokens the app accepts (`https://api.rakomi.com/t/tn_…`, or your tenant's
+own issuer domain). It is never derived from `apiBaseURL`: a base URL on
+`api.rakomi.com` names the platform, not your environment. Metadata and signing
+keys come from discovery of that issuer, and a token issued for any other issuer
+is rejected.
 
 ## Browser sign-in with an OAuth client (no publishable key)
 
@@ -127,10 +138,13 @@ P-256 signatures, `Security` framework for Keychain + RSA signature verification
 
 ## Custom URL scheme caveats
 
-This SDK uses custom URL schemes (`myapp://callback`). Universal Links /
+This SDK uses custom URL schemes (`com.example.myapp://callback`). Universal Links /
 Associated Domains migration is planned and does not ship today.
-Until then, ensure your scheme is unique to your app's bundle identifier
-to avoid scheme-hijack on a multi-tenant device.
+The scheme must be a reverse-DNS name (RFC 8252 §7.1), ideally your bundle
+identifier, so no other app on the device can claim it. `RakomiAuthConfiguration`
+throws `redirect_uri_not_registrable` for a `redirectURI` or
+`postLogoutRedirectURI` the server would not register: a bare scheme such as
+`myapp:`, a URI with neither a host nor a path, a fragment or a `*`.
 
 ## Provisioning & code-signing
 
@@ -146,14 +160,14 @@ to avoid scheme-hijack on a multi-tenant device.
 <array>
   <dict>
     <key>CFBundleURLSchemes</key>
-    <array><string>myapp</string></array>
+    <array><string>com.example.myapp</string></array>
   </dict>
 </array>
 ```
 
 ## Transport security
 
-`RakomiAuthConfiguration(apiBaseURL:)` requires `https://`. Exactly one
+`RakomiAuthConfiguration(apiBaseURL:)` and `issuer` require `https://`. Exactly one
 exception exists, for local development, and the initializer throws without it:
 an `http://` URL is accepted only when the host is exactly `localhost`, or a
 dotted-quad IPv4 address in `127.0.0.0/8` or `10.0.0.0/8`. Any other `http://`
@@ -246,11 +260,11 @@ let start = try await RakomiAuth.shared.startDeviceAuthorization()
 ## Distribution
 
 ```
-.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.3.0")
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.4.0")
 ```
 
 Add `RakomiSDK` to your target's dependencies. Releases on this repository are tagged with bare
-SemVer (`X.Y.Z`, no prefix) — e.g. `0.3.0` — matching the `from:` version above.
+SemVer (`X.Y.Z`, no prefix) — e.g. `0.4.0` — matching the `from:` version above.
 
 ## Development
 

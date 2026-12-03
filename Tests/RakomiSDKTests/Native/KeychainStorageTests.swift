@@ -38,8 +38,9 @@ final class KeychainStorageTests: XCTestCase {
 
         let configuration = try! RakomiAuthConfiguration(
             publishableKey: "pk_test_t1",
-            redirectURI: URL(string: "rakomi://callback")!,
-            apiBaseURL: URL(string: "https://api.rakomi.test")!
+            redirectURI: URL(string: "com.rakomi.test://callback")!,
+            apiBaseURL: URL(string: "https://api.rakomi.test")!,
+            issuer: testTenantIssuer
         )
         let auth = RakomiAuth(configuration: configuration, adapter: adapter)
         await auth.hydrate()

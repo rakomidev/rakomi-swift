@@ -31,7 +31,9 @@ import RakomiSDK
       ContentView()
         .rakomi(configuration: try! RakomiAuthConfiguration(
           publishableKey: "pk_test_acme",
-          redirectURI: URL(string: "rakomidemo://callback")!
+          redirectURI: URL(string: "com.example.rakomidemo:/callback")!,
+          // The exact `iss` of your environment.
+          issuer: URL(string: "https://api.rakomi.com/t/tn_…")!
         ))
     }
   }
@@ -54,7 +56,7 @@ struct ContentView: View {
 <array>
   <dict>
     <key>CFBundleURLSchemes</key>
-    <array><string>rakomidemo</string></array>
+    <array><string>com.example.rakomidemo</string></array>
   </dict>
 </array>
 ```
