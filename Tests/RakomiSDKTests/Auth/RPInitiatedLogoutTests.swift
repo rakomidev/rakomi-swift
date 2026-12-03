@@ -387,6 +387,7 @@ final class RPInitiatedLogoutTests: XCTestCase {
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 redirectURI: URL(string: "com.example.app://callback")!,
+                issuer: testTenantIssuer,
                 clientId: "client_app",
                 postLogoutRedirectURI: URL(string: "https://example.test/out")!
             )
@@ -466,6 +467,7 @@ final class RPInitiatedLogoutTests: XCTestCase {
             XCTAssertThrowsError(
                 try RakomiAuthConfiguration(
                     redirectURI: URL(string: "com.example.app://callback")!,
+                    issuer: testTenantIssuer,
                     clientId: "client_app",
                     endSessionTimeout: value
                 )

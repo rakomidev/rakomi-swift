@@ -178,7 +178,7 @@ final class RefreshTransientFailureTests: XCTestCase {
         StubURLProtocol.responses[jwksHost] = (fixtures.jwksJSON, 200, ["Content-Type": "application/json"])
         let config = try RakomiAuthConfiguration(
             publishableKey: "pk_test_transient_\(UUID().uuidString.prefix(8))",
-            redirectURI: URL(string: "transient://callback")!,
+            redirectURI: URL(string: "com.example.transient://callback")!,
             apiBaseURL: URL(string: fixtures.issuer)!,
             issuer: URL(string: fixtures.issuer)!,
             jwksURL: URL(string: "https://\(jwksHost)/.well-known/jwks.json")!,

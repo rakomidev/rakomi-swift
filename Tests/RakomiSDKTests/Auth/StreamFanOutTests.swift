@@ -21,8 +21,9 @@ final class StreamFanOutTests: XCTestCase {
     private func makeAuth() throws -> RakomiAuth {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: "pk_test_fanout",
-            redirectURI: URL(string: "fanout://callback")!,
-            apiBaseURL: URL(string: "https://api.example.test")!
+            redirectURI: URL(string: "com.example.fanout://callback")!,
+            apiBaseURL: URL(string: "https://api.example.test")!,
+            issuer: testTenantIssuer
         )
         return RakomiAuth(configuration: configuration, adapter: TestAdapter())
     }

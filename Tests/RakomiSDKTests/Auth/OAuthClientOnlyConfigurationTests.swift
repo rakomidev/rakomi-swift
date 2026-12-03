@@ -81,7 +81,8 @@ final class OAuthClientOnlyConfigurationTests: XCTestCase {
         XCTAssertFalse(configuration.supportsPasswordSignIn, "the prebuilt form must not offer password fields")
         let keyed = try RakomiAuthConfiguration(
             publishableKey: "pk_test_x",
-            redirectURI: URL(string: "com.example.app://callback")!
+            redirectURI: URL(string: "com.example.app://callback")!,
+            issuer: testTenantIssuer
         )
         XCTAssertTrue(keyed.supportsPasswordSignIn)
         XCTAssertEqual(
@@ -91,19 +92,25 @@ final class OAuthClientOnlyConfigurationTests: XCTestCase {
     }
 
     func testNeitherAKeyNorAClientIdIsRefused() {
-        XCTAssertThrowsError(try RakomiAuthConfiguration(redirectURI: redirect)) { error in
+        XCTAssertThrowsError(try RakomiAuthConfiguration(redirectURI: redirect, issuer: testTenantIssuer)) { error in
             let err = error as? SdkError
             XCTAssertEqual(err?.code, .invalidConfig)
             XCTAssertEqual(err?.redactedMessage, "publishable_key_or_client_id_required")
         }
-        XCTAssertThrowsError(try RakomiAuthConfiguration(redirectURI: redirect, clientId: "")) { error in
+        XCTAssertThrowsError(try RakomiAuthConfiguration(redirectURI: redirect, issuer: testTenantIssuer, clientId: ""))
+        { error in
             XCTAssertEqual((error as? SdkError)?.redactedMessage, "publishable_key_or_client_id_required")
         }
     }
 
     func testAnEmptyPublishableKeyIsStillRefused() {
         XCTAssertThrowsError(
-            try RakomiAuthConfiguration(publishableKey: "", redirectURI: redirect, clientId: "client_app")
+            try RakomiAuthConfiguration(
+                publishableKey: "",
+                redirectURI: redirect,
+                issuer: testTenantIssuer,
+                clientId: "client_app"
+            )
         ) { error in
             XCTAssertEqual((error as? SdkError)?.redactedMessage, "publishable_key_empty")
         }
@@ -154,6 +161,7 @@ final class OAuthClientOnlyConfigurationTests: XCTestCase {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: "pk_test_both",
             redirectURI: redirect,
+            issuer: testTenantIssuer,
             clientId: "client_app"
         )
         XCTAssertEqual(configuration.instanceKey, "pk_test_both")
