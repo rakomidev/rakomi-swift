@@ -2,6 +2,30 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.3 → 0.4
+
+Update the package requirement to `from: "0.4.0"`.
+
+### `issuer` is required
+
+`RakomiAuthConfiguration(issuer:)` is a required `URL`: the exact `iss` of the environment whose
+tokens the app accepts, for example `https://api.rakomi.com/t/tn_…` (or the tenant's own issuer
+domain). It was optional and, left out, was derived from `apiBaseURL`; for `https://api.rakomi.com`
+or a local host that was the platform issuer, which the tokens of your environment do not carry.
+
+```swift
+let configuration = try RakomiAuthConfiguration(
+    publishableKey: "pk_live_acme",
+    redirectURI: URL(string: "com.example.myapp://callback")!,
+    issuer: URL(string: "https://api.rakomi.com/t/tn_…")!
+)
+```
+
+Decode the `iss` claim of a token your environment issued to find the value. It must be `https`
+(`http` only on a loopback host). Metadata, signing keys and every `iss` check use it; a token issued
+for another issuer is rejected. `jwksURL` stays optional: leave it `nil` so keys come from the
+issuer's own discovery document.
+
 ## 0.2 → 0.3
 
 Update the package requirement:

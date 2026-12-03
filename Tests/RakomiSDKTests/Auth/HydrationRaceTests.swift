@@ -50,8 +50,9 @@ final class HydrationRaceTests: XCTestCase {
     private func configuration() throws -> RakomiAuthConfiguration {
         try RakomiAuthConfiguration(
             publishableKey: "pk_test_hydration",
-            redirectURI: URL(string: "hydration://callback")!,
-            apiBaseURL: URL(string: "https://api.example.test")!
+            redirectURI: URL(string: "com.example.hydration://callback")!,
+            apiBaseURL: URL(string: "https://api.example.test")!,
+            issuer: testTenantIssuer
         )
     }
 

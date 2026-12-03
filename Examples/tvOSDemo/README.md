@@ -14,7 +14,9 @@ import RakomiSDK
         .rakomi(configuration: try! RakomiAuthConfiguration(
           publishableKey: "pk_test_acme",
           // tvOS does not use redirectURI — placeholder accepted.
-          redirectURI: URL(string: "tvos://placeholder")!
+          redirectURI: URL(string: "tvos://placeholder")!,
+          // The exact `iss` of your environment.
+          issuer: URL(string: "https://api.rakomi.com/t/tn_…")!
         ))
     }
   }

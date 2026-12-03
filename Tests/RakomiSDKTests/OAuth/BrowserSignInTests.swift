@@ -19,6 +19,7 @@ final class BrowserSignInTests: XCTestCase {
             publishableKey: "pk_test_browser",
             redirectURI: URL(string: "com.rakomi.quickstart://callback")!,
             apiBaseURL: URL(string: "https://api.example.test")!,
+            issuer: testTenantIssuer,
             clientId: clientId
         )
     }

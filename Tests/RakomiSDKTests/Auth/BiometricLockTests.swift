@@ -42,8 +42,9 @@ final class BiometricLockTests: XCTestCase {
     private func configuration(lock: Bool, window: TimeInterval = 30) throws -> RakomiAuthConfiguration {
         try RakomiAuthConfiguration(
             publishableKey: "pk_test_biolock",
-            redirectURI: URL(string: "biolock://callback")!,
+            redirectURI: URL(string: "com.example.biolock://callback")!,
             apiBaseURL: URL(string: "https://api.example.test")!,
+            issuer: testTenantIssuer,
             freshAuthWindow: window,
             requireBiometricUnlock: lock
         )
@@ -203,7 +204,8 @@ final class BiometricLockTests: XCTestCase {
     func testLockIsOffByDefault() throws {
         let config = try RakomiAuthConfiguration(
             publishableKey: "pk_test_biolock",
-            redirectURI: URL(string: "biolock://callback")!
+            redirectURI: URL(string: "com.example.biolock://callback")!,
+            issuer: testTenantIssuer
         )
         XCTAssertFalse(config.requireBiometricUnlock)
     }

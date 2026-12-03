@@ -14,6 +14,56 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
+API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.3 → 0.4 upgrade steps.
+
+### Security
+
+- Token verification no longer has a default issuer. A configuration that left `issuer` out derived it
+  from `apiBaseURL`, which for `https://api.rakomi.com` (the default) or a local host is the issuer of
+  the Rakomi platform, not of your environment: the app trusted the platform's keys and metadata and
+  rejected its own environment's tokens. `issuer` is now required, and signing keys,
+  authorization-server metadata and the `iss` checks are anchored on it alone.
+
+### Changed
+
+- **Breaking:** `RakomiAuthConfiguration.init(issuer:)` takes a required `URL` (the exact `iss` of
+  your environment, for example `https://api.rakomi.com/t/tn_…`); it was optional and derived from
+  `apiBaseURL`. Every call site must pass it.
+- **Breaking:** the issuer is no longer derived from `apiBaseURL`, and no platform issuer is assumed.
+  A token issued for any other issuer is rejected. See `MIGRATION.md`.
+
+### Fixed
+
+- `signOut()` now ends the session in every controller state, not only after a successful sign-in or
+  refresh: the refresh token, the client marker and the ID token are read from storage, so a sign-out
+  from an error state, during session restore, or with a token left in storage still revokes the refresh
+  token (a browser sign-in session) and still opens the hosted logout. A first-party session is ended on
+  the server with its access token, as before; signed out from a state that holds no access token, it is
+  cleared on the device only.
+- `signOut()` clears the local session (Keychain and state) before any network call, then revokes with
+  the values read beforehand. A revocation that fails or does not return no longer leaves the refresh
+  token stored. (In 0.3.0 the session was revoked first and cleared after.)
+- Session restore at launch: when the refresh succeeds but the new access token fails verification, the
+  rotated refresh token is removed from the Keychain and revoked (best effort) before the state becomes
+  `signedOut`. Before, it stayed stored and the next launch restored the session from it.
+- A refresh still in flight when the user signs out (or signs in again) no longer stores its rotated
+  refresh token or reports `authenticated`: it fails with `REFRESH_FAILED` /
+  `session_ended_during_refresh`, and the tokens the server issued it are ended best effort (revoked for
+  a browser sign-in session, `POST /v1/auth/logout` for a first-party session). A refresh failure that
+  arrives after a new sign-in no longer clears the new session.
+- `RakomiAuthConfiguration` refuses a `redirectURI` or `postLogoutRedirectURI` the server would not
+  register, with `invalidConfig` / `redirect_uri_not_registrable: <reason>`: the scheme must be a
+  reverse-DNS name (RFC 8252 §7.1, e.g. `com.example.app:/logout`), never a bare scheme such as `myapp:`,
+  and the URI needs a host or a path and carries no fragment and no `*`; a scheme in an operating-system or
+  browser vendor's namespace (`microsoft.windows.camera:`, `com.apple.…`, `ms-…`, `x-apple…`) is
+  refused too, case-insensitively. Before, a bare scheme was
+  accepted, and sign-out ended on the server's logout page instead of returning to the app. The server
+  never registers such a URI, so no working configuration changes.
+
 ## [0.3.0] - 2026-12-02
 
 API version: /v1

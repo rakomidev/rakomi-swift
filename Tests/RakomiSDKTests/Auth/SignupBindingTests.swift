@@ -80,8 +80,9 @@ final class SignupBindingTests: XCTestCase {
         BindingStubProtocol.reset()
         let configuration = try RakomiAuthConfiguration(
             publishableKey: "pk_test_bind",
-            redirectURI: URL(string: "rakomi://callback")!,
-            apiBaseURL: URL(string: "https://api.binding.test")!
+            redirectURI: URL(string: "com.rakomi.test://callback")!,
+            apiBaseURL: URL(string: "https://api.binding.test")!,
+            issuer: testTenantIssuer
         )
         let stub = URLSessionConfiguration.ephemeral
         stub.protocolClasses = [BindingStubProtocol.self]

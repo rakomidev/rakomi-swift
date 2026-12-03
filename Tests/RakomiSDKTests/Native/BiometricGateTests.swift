@@ -14,8 +14,9 @@ final class BiometricGateTests: XCTestCase {
     private func makeAuth(adapter: TestAdapter) throws -> RakomiAuth {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: "pk_test_t1",
-            redirectURI: URL(string: "rakomi://callback")!,
-            apiBaseURL: URL(string: "https://api.rakomi.test")!
+            redirectURI: URL(string: "com.rakomi.test://callback")!,
+            apiBaseURL: URL(string: "https://api.rakomi.test")!,
+            issuer: testTenantIssuer
         )
         return RakomiAuth(configuration: configuration, adapter: adapter)
     }
