@@ -4,6 +4,10 @@ import Foundation
 
 @testable import RakomiSDK
 
+/// Issuer of the tenant environment the test configurations sign in to. Every
+/// configuration names its issuer; none is derived.
+let testTenantIssuer = URL(string: "https://api.rakomi.com/t/tn_test")!
+
 actor InMemoryDictStore {
     var values: [String: String] = [:]
 

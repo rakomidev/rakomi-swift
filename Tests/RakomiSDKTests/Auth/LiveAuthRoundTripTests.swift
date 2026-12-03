@@ -32,6 +32,7 @@ final class LiveAuthRoundTripTests: XCTestCase {
 
     private struct LiveEnvironment {
         let apiBaseURL: URL
+        let issuer: URL
         let publishableKey: String
         let email: String
         let password: String
@@ -43,11 +44,18 @@ final class LiveAuthRoundTripTests: XCTestCase {
             let base = env["RAKOMI_LIVE_API_BASE_URL"], let url = URL(string: base),
             let key = env["RAKOMI_LIVE_PUBLISHABLE_KEY"],
             let email = env["RAKOMI_LIVE_EMAIL"],
-            let password = env["RAKOMI_LIVE_PASSWORD"]
+            let password = env["RAKOMI_LIVE_PASSWORD"],
+            let issuerRaw = env["RAKOMI_LIVE_ISSUER"], let issuer = URL(string: issuerRaw)
         else {
             throw XCTSkip("live API environment not configured")
         }
-        return LiveEnvironment(apiBaseURL: url, publishableKey: key, email: email, password: password)
+        return LiveEnvironment(
+            apiBaseURL: url,
+            issuer: issuer,
+            publishableKey: key,
+            email: email,
+            password: password
+        )
     }
 
     func testPasswordSignInRefreshAndSignOut() async throws {
@@ -55,10 +63,9 @@ final class LiveAuthRoundTripTests: XCTestCase {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: live.publishableKey,
             redirectURI: URL(string: "com.rakomi.livetest://callback")!,
-            apiBaseURL: live.apiBaseURL
+            apiBaseURL: live.apiBaseURL,
+            issuer: live.issuer
         )
-        // No issuer or audience override: tokens carry the platform issuer and
-        // audience whatever host served them, which is what the defaults expect.
         let auth = RakomiAuth(configuration: configuration, adapter: TestAdapter())
 
         // Record what the SDK emits, so a failure names the reason instead of

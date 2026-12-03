@@ -1,6 +1,6 @@
 // Live exercise of the SDK's public surface against a running API.
 //
-// Skipped unless RAKOMI_LIVE_* is set, so `swift test` and CI pass it over. It
+// Skipped unless RAKOMI_LIVE_* (including RAKOMI_LIVE_ISSUER) is set, so `swift test` and CI pass it over. It
 // exists because the defects that made this SDK unable to authenticate were all
 // invisible to a suite that never spoke to a server: a header nothing reads, a
 // wire shape nothing matches, a key set nothing could parse. Each case below
@@ -17,6 +17,7 @@ import CryptoKit
 
 struct LiveConfig {
     let apiBaseURL: URL
+    let issuer: URL
     let publishableKey: String
     let email: String
     let password: String
@@ -27,11 +28,12 @@ struct LiveConfig {
             let base = env["RAKOMI_LIVE_API_BASE_URL"], let url = URL(string: base),
             let key = env["RAKOMI_LIVE_PUBLISHABLE_KEY"],
             let email = env["RAKOMI_LIVE_EMAIL"],
-            let password = env["RAKOMI_LIVE_PASSWORD"]
+            let password = env["RAKOMI_LIVE_PASSWORD"],
+            let issuerRaw = env["RAKOMI_LIVE_ISSUER"], let issuer = URL(string: issuerRaw)
         else {
             throw XCTSkip("live API environment not configured")
         }
-        return LiveConfig(apiBaseURL: url, publishableKey: key, email: email, password: password)
+        return LiveConfig(apiBaseURL: url, issuer: issuer, publishableKey: key, email: email, password: password)
     }
 }
 
@@ -74,7 +76,8 @@ final class LiveSurfaceTests: XCTestCase {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: publishableKey ?? live.publishableKey,
             redirectURI: URL(string: "com.rakomi.livetest://callback")!,
-            apiBaseURL: apiBaseURL ?? live.apiBaseURL
+            apiBaseURL: apiBaseURL ?? live.apiBaseURL,
+            issuer: live.issuer
         )
         let auth = RakomiAuth(configuration: configuration, adapter: TestAdapter())
         let log = StateLog()
@@ -142,7 +145,8 @@ final class LiveSurfaceTests: XCTestCase {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: live.publishableKey,
             redirectURI: URL(string: "com.rakomi.livetest://callback")!,
-            apiBaseURL: live.apiBaseURL
+            apiBaseURL: live.apiBaseURL,
+            issuer: live.issuer
         )
         let adapter = TestAdapter()
         let auth = RakomiAuth(configuration: configuration, adapter: adapter)
@@ -268,6 +272,7 @@ final class LiveSurfaceTests: XCTestCase {
             publishableKey: live.publishableKey,
             redirectURI: URL(string: "com.rakomi.quickstart://callback")!,
             apiBaseURL: live.apiBaseURL,
+            issuer: live.issuer,
             clientId: clientId
         )
         let adapter = TestAdapter()
@@ -310,6 +315,7 @@ final class LiveSurfaceTests: XCTestCase {
             publishableKey: live.publishableKey,
             redirectURI: URL(string: "com.rakomi.quickstart://callback")!,
             apiBaseURL: live.apiBaseURL,
+            issuer: live.issuer,
             clientId: clientId
         )
         let adapter = TestAdapter()

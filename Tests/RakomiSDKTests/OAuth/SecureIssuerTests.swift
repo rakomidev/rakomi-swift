@@ -42,7 +42,7 @@ final class SecureIssuerTests: XCTestCase {
     private let redirect = URL(string: "com.example.app://callback")!
 
     private func configuration(
-        issuer: String?,
+        issuer: String,
         apiBaseURL: String = "https://api.example.test"
     ) throws
         -> RakomiAuthConfiguration
@@ -50,7 +50,7 @@ final class SecureIssuerTests: XCTestCase {
         try RakomiAuthConfiguration(
             redirectURI: redirect,
             apiBaseURL: URL(string: apiBaseURL)!,
-            issuer: issuer.map { URL(string: $0)! },
+            issuer: URL(string: issuer)!,
             clientId: "client_app"
         )
     }
@@ -72,9 +72,9 @@ final class SecureIssuerTests: XCTestCase {
         XCTAssertNoThrow(try configuration(issuer: "https://login.example.test"))
     }
 
-    func testADerivedHttpIssuerIsRefusedToo() {
-        // An http LAN API host derives an http issuer; it needs an explicit https one.
-        XCTAssertThrowsError(try configuration(issuer: nil, apiBaseURL: "http://10.1.0.5:3001")) { error in
+    func testAnHttpIssuerIsRefusedForAnHttpLANAPIHostToo() {
+        XCTAssertThrowsError(try configuration(issuer: "http://10.1.0.5:3001", apiBaseURL: "http://10.1.0.5:3001")) {
+            error in
             XCTAssertEqual((error as? SdkError)?.redactedMessage, "issuer_must_be_https")
         }
         XCTAssertNoThrow(

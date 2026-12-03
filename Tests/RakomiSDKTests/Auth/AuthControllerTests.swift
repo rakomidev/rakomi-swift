@@ -9,8 +9,9 @@ final class AuthControllerTests: XCTestCase {
     func testInitialStateIsLoading() async throws {
         let configuration = try RakomiAuthConfiguration(
             publishableKey: "pk_test_t1",
-            redirectURI: URL(string: "rakomi://callback")!,
-            apiBaseURL: URL(string: "https://api.rakomi.test")!
+            redirectURI: URL(string: "com.rakomi.test://callback")!,
+            apiBaseURL: URL(string: "https://api.rakomi.test")!,
+            issuer: testTenantIssuer
         )
         let auth = RakomiAuth(configuration: configuration, adapter: TestAdapter())
         let state = await auth.controller.currentState()
@@ -20,8 +21,9 @@ final class AuthControllerTests: XCTestCase {
     func testTenantIdParsedFromPublishableKey() throws {
         let cfg = try RakomiAuthConfiguration(
             publishableKey: "pk_live_acme_inc",
-            redirectURI: URL(string: "myapp://callback")!,
-            apiBaseURL: URL(string: "https://api.rakomi.test")!
+            redirectURI: URL(string: "com.example.myapp://callback")!,
+            apiBaseURL: URL(string: "https://api.rakomi.test")!,
+            issuer: testTenantIssuer
         )
         XCTAssertEqual(cfg.tenantId, "acme_inc")
     }
@@ -31,7 +33,8 @@ final class AuthControllerTests: XCTestCase {
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
                 redirectURI: URL(string: "https://evil.example/callback")!,
-                apiBaseURL: URL(string: "https://api.rakomi.test")!
+                apiBaseURL: URL(string: "https://api.rakomi.test")!,
+                issuer: testTenantIssuer
             )
         )
     }
@@ -41,7 +44,8 @@ final class AuthControllerTests: XCTestCase {
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
                 redirectURI: URL(string: "javascript://x")!,
-                apiBaseURL: URL(string: "https://api.rakomi.test")!
+                apiBaseURL: URL(string: "https://api.rakomi.test")!,
+                issuer: testTenantIssuer
             )
         )
     }
@@ -50,8 +54,9 @@ final class AuthControllerTests: XCTestCase {
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
-                redirectURI: URL(string: "myapp://callback")!,
-                apiBaseURL: URL(string: "http://evil.example")!
+                redirectURI: URL(string: "com.example.myapp://callback")!,
+                apiBaseURL: URL(string: "http://evil.example")!,
+                issuer: testTenantIssuer
             )
         )
     }
@@ -60,15 +65,17 @@ final class AuthControllerTests: XCTestCase {
         XCTAssertNoThrow(
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
-                redirectURI: URL(string: "myapp://callback")!,
-                apiBaseURL: URL(string: "http://localhost:3001")!
+                redirectURI: URL(string: "com.example.myapp://callback")!,
+                apiBaseURL: URL(string: "http://localhost:3001")!,
+                issuer: testTenantIssuer
             )
         )
         XCTAssertNoThrow(
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
-                redirectURI: URL(string: "myapp://callback")!,
-                apiBaseURL: URL(string: "http://127.0.0.1:3001")!
+                redirectURI: URL(string: "com.example.myapp://callback")!,
+                apiBaseURL: URL(string: "http://127.0.0.1:3001")!,
+                issuer: testTenantIssuer
             )
         )
     }
@@ -79,15 +86,17 @@ final class AuthControllerTests: XCTestCase {
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
-                redirectURI: URL(string: "myapp://callback")!,
-                apiBaseURL: URL(string: "http://attacker.localhost.example.com")!
+                redirectURI: URL(string: "com.example.myapp://callback")!,
+                apiBaseURL: URL(string: "http://attacker.localhost.example.com")!,
+                issuer: testTenantIssuer
             )
         )
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
-                redirectURI: URL(string: "myapp://callback")!,
-                apiBaseURL: URL(string: "http://10.example.com")!
+                redirectURI: URL(string: "com.example.myapp://callback")!,
+                apiBaseURL: URL(string: "http://10.example.com")!,
+                issuer: testTenantIssuer
             )
         )
     }
@@ -96,8 +105,9 @@ final class AuthControllerTests: XCTestCase {
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 publishableKey: "",
-                redirectURI: URL(string: "myapp://callback")!,
-                apiBaseURL: URL(string: "https://api.rakomi.test")!
+                redirectURI: URL(string: "com.example.myapp://callback")!,
+                apiBaseURL: URL(string: "https://api.rakomi.test")!,
+                issuer: testTenantIssuer
             )
         )
     }
