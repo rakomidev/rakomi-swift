@@ -75,10 +75,14 @@ public actor TestAdapter: RakomiNativeAdapter {
     /// before the browser opens can only be proven by counting.
     public private(set) var browserLaunchCount = 0
     public private(set) var lastBrowserURL: URL?
+    public private(set) var lastCallbackURL: URL?
+    public private(set) var lastPrefersEphemeral: Bool?
 
-    public func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult {
+    public func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
         browserLaunchCount += 1
         lastBrowserURL = url
+        lastCallbackURL = callbackURL
+        lastPrefersEphemeral = prefersEphemeral
         return browserResult
     }
 

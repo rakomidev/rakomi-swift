@@ -136,11 +136,16 @@ P-256 signatures, `Security` framework for Keychain + RSA signature verification
   is revoked there on sign-out (`revocation_endpoint`); every other session
   refreshes at `/v1/auth/refresh`.
 
-## Custom URL scheme caveats
+## Redirect URIs
 
-This SDK uses custom URL schemes (`com.example.myapp://callback`). Universal Links /
-Associated Domains migration is planned and does not ship today.
-The scheme must be a reverse-DNS name (RFC 8252 §7.1), ideally your bundle
+Recommended: a claimed `https` redirect URI (RFC 8252 §7.2), such as
+`https://app.example.com/oauth/callback`, on iOS 17.4, macOS 14.4 or visionOS 1.1
+and later. Host `/.well-known/apple-app-site-association` with a `webcredentials`
+entry for your app and add the `webcredentials:<domain>` Associated Domains
+entitlement. The server then reuses the user's stored consent instead of showing
+the consent screen at every sign-in.
+
+Otherwise a custom URL scheme (`com.example.myapp://callback`). The scheme must be a reverse-DNS name (RFC 8252 §7.1), ideally your bundle
 identifier, so no other app on the device can claim it. `RakomiAuthConfiguration`
 throws `redirect_uri_not_registrable` for a `redirectURI` or
 `postLogoutRedirectURI` the server would not register: a bare scheme such as
@@ -260,11 +265,11 @@ let start = try await RakomiAuth.shared.startDeviceAuthorization()
 ## Distribution
 
 ```
-.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.4.0")
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.5.0")
 ```
 
 Add `RakomiSDK` to your target's dependencies. Releases on this repository are tagged with bare
-SemVer (`X.Y.Z`, no prefix) — e.g. `0.4.0` — matching the `from:` version above.
+SemVer (`X.Y.Z`, no prefix) — e.g. `0.5.0` — matching the `from:` version above.
 
 ## Development
 

@@ -81,8 +81,8 @@ private actor MintTimeAdapter: RakomiNativeAdapter {
     func userDefaultsRead(key: String) async -> String? { await inner.userDefaultsRead(key: key) }
     func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
     func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
-    func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult {
-        let result = await inner.launchSystemBrowser(url: url, callbackScheme: callbackScheme)
+    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
+        let result = await inner.launchSystemBrowser(url: url, callbackURL: callbackURL, prefersEphemeral: prefersEphemeral)
         guard hangsBrowser else { return result }
         // A logout page that never returns: only a dismissal ends the call.
         return await withCheckedContinuation { pending = $0 }
@@ -170,7 +170,8 @@ final class RPInitiatedLogoutTests: XCTestCase {
         endSessionTimeout: TimeInterval = 30,
         postLogoutRedirect: URL?? = .none,
         apiBaseURL: String? = nil,
-        storage: TestAdapter = TestAdapter()
+        storage: TestAdapter = TestAdapter(),
+        ephemeral: Bool = false
     ) async throws -> Harness {
         LogoutURLProtocol.reset(jwks: f.jwks)
         // The fixture tokens name `audience` as their `aud`, so it doubles as the
@@ -183,6 +184,7 @@ final class RPInitiatedLogoutTests: XCTestCase {
             clientId: f.audience,
             postLogoutRedirectURI: postLogoutRedirect ?? postLogout,
             endSessionTimeout: endSessionTimeout,
+            prefersEphemeralWebBrowserSession: ephemeral,
             audience: f.audience
         )
         let stub = URLSessionConfiguration.ephemeral
@@ -383,13 +385,82 @@ final class RPInitiatedLogoutTests: XCTestCase {
         XCTAssertEqual(q["post_logout_redirect_uri"], h.configuration.redirectURI.absoluteString)
     }
 
-    func testAnHttpsPostLogoutRedirectIsRefused() {
+    func testAClaimedHttpsPostLogoutRedirectIsAccepted() throws {
+        let configuration = try RakomiAuthConfiguration(
+            redirectURI: URL(string: "com.example.app://callback")!,
+            issuer: testTenantIssuer,
+            clientId: "client_app",
+            postLogoutRedirectURI: URL(string: "https://example.test/out")!
+        )
+        XCTAssertEqual(configuration.postLogoutRedirectURI?.absoluteString, "https://example.test/out")
+    }
+
+    func testAClaimedHttpsPostLogoutRedirectIsTheBrowserCallback() async throws {
+        let f = try LogoutFixtures.load()
+        let claimed = URL(string: "https://app.example.com/oauth/logout")!
+        let h = try await harness(f, endSessionEndpoint: endSession, postLogoutRedirect: .some(claimed))
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+
+        let q = try query(await h.adapter.inner.lastBrowserURL)
+        XCTAssertEqual(q["post_logout_redirect_uri"], claimed.absoluteString)
+        let callback = await h.adapter.inner.lastCallbackURL
+        XCTAssertEqual(callback, claimed)
+    }
+
+    // MARK: Ephemeral browser session (the default)
+
+    func testTheBrowserSessionIsEphemeralByDefault() throws {
+        let configuration = try RakomiAuthConfiguration(
+            redirectURI: URL(string: "com.example.app://callback")!,
+            issuer: testTenantIssuer,
+            clientId: "client_app"
+        )
+        XCTAssertTrue(configuration.prefersEphemeralWebBrowserSession)
+    }
+
+    /// An ephemeral sheet keeps no login cookie, so there is nothing for the
+    /// end-session page to clear and the server ends no session from
+    /// `id_token_hint` alone: sign-out revokes the refresh token (which ends
+    /// its session) and opens no sheet, so iOS shows no prompt.
+    func testAnEphemeralSignOutRevokesAndOpensNoBrowser() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, ephemeral: true)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+
+        let launches = await h.adapter.inner.browserLaunchCount
+        XCTAssertEqual(launches, 0)
+        XCTAssertTrue(
+            LogoutURLProtocol.requested().contains { $0.path == "/oauth/revoke" },
+            "the refresh token is revoked"
+        )
+        for key in h.keys {
+            let value = await h.adapter.storageRead(key: key)
+            XCTAssertNil(value, key)
+        }
+    }
+
+    func testANonEphemeralEndSessionSheetSharesCookies() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, ephemeral: false)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        await h.controller.signOut()
+
+        let ephemeral = await h.adapter.inner.lastPrefersEphemeral
+        XCTAssertEqual(ephemeral, false)
+    }
+
+    func testAnHttpPostLogoutRedirectIsRefused() {
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 redirectURI: URL(string: "com.example.app://callback")!,
                 issuer: testTenantIssuer,
                 clientId: "client_app",
-                postLogoutRedirectURI: URL(string: "https://example.test/out")!
+                postLogoutRedirectURI: URL(string: "http://example.test/out")!
             )
         ) { error in
             XCTAssertEqual((error as? SdkError)?.redactedMessage, "redirect_uri_scheme_forbidden")

@@ -77,7 +77,7 @@ private actor RefreshWriteFailsAdapter: RakomiNativeAdapter {
     func userDefaultsRead(key: String) async -> String? { await inner.userDefaultsRead(key: key) }
     func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
     func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
-    func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult { .cancelled }
+    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult { .cancelled }
     func biometricAvailable() async -> Bool { true }
     func requestBiometric(reason: String) async -> BiometricResult { .success }
     func supportsNativePasskey() async -> Bool { false }

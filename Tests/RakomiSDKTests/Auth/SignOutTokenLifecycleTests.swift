@@ -113,8 +113,8 @@ private actor TimelineAdapter: RakomiNativeAdapter {
     func userDefaultsRead(key: String) async -> String? { await inner.userDefaultsRead(key: key) }
     func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
     func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
-    func launchSystemBrowser(url: URL, callbackScheme: String) async -> BrowserAuthSessionResult {
-        await inner.launchSystemBrowser(url: url, callbackScheme: callbackScheme)
+    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
+        await inner.launchSystemBrowser(url: url, callbackURL: callbackURL, prefersEphemeral: prefersEphemeral)
     }
     func biometricAvailable() async -> Bool { true }
     func requestBiometric(reason: String) async -> BiometricResult { .success }
@@ -241,6 +241,8 @@ final class SignOutTokenLifecycleTests: XCTestCase {
             issuer: URL(string: f.issuer)!,
             jwksURL: URL(string: "https://jwks.lifecycle.test/.well-known/jwks.json")!,
             clientId: f.audience,
+            // The end-session sheet opens only for a shared (non-ephemeral) browser session.
+            prefersEphemeralWebBrowserSession: false,
             audience: f.audience
         )
         let adapter = TimelineAdapter(

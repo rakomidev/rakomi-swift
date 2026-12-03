@@ -28,15 +28,55 @@ final class AuthControllerTests: XCTestCase {
         XCTAssertEqual(cfg.tenantId, "acme_inc")
     }
 
-    func testRedirectURISchemeGuardRejectsHttps() {
+    /// RFC 8252 §7.2: a claimed `https` redirect is accepted (the app proves
+    /// it owns the domain, so the server may reuse stored consent).
+    func testRedirectURIClaimedHttpsIsAccepted() throws {
+        let cfg = try RakomiAuthConfiguration(
+            publishableKey: "pk_test_t1",
+            redirectURI: URL(string: "https://app.example.com/oauth/callback")!,
+            apiBaseURL: URL(string: "https://api.rakomi.test")!,
+            issuer: testTenantIssuer,
+            postLogoutRedirectURI: URL(string: "https://app.example.com/oauth/logout")!
+        )
+        XCTAssertEqual(cfg.redirectURI.absoluteString, "https://app.example.com/oauth/callback")
+    }
+
+    func testRedirectURISchemeGuardRejectsHttpAndLocalHttps() {
+        for uri in [
+            "http://app.example.com/callback",
+            "http://127.0.0.1:8080/callback",
+            "https://localhost/callback",
+            "https://127.0.0.1/callback",
+            "https://[::1]/callback",
+            "https://user:pw@app.example.com/callback",
+        ] {
+            XCTAssertThrowsError(
+                try RakomiAuthConfiguration(
+                    publishableKey: "pk_test_t1",
+                    redirectURI: URL(string: uri)!,
+                    apiBaseURL: URL(string: "https://api.rakomi.test")!,
+                    issuer: testTenantIssuer
+                ),
+                uri
+            ) { error in
+                XCTAssertEqual((error as? SdkError)?.redactedMessage, "redirect_uri_scheme_forbidden", uri)
+            }
+        }
+    }
+
+    func testRedirectURIHttpsWithFragmentIsRefused() {
         XCTAssertThrowsError(
             try RakomiAuthConfiguration(
                 publishableKey: "pk_test_t1",
-                redirectURI: URL(string: "https://evil.example/callback")!,
+                redirectURI: URL(string: "https://app.example.com/callback#x")!,
                 apiBaseURL: URL(string: "https://api.rakomi.test")!,
                 issuer: testTenantIssuer
             )
-        )
+        ) { error in
+            XCTAssertTrue(
+                (error as? SdkError)?.redactedMessage.hasPrefix("redirect_uri_not_registrable") == true
+            )
+        }
     }
 
     func testRedirectURISchemeGuardRejectsJavascript() {

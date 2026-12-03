@@ -68,10 +68,11 @@ final class AuthorizationRequestParametersTests: XCTestCase {
     private func configuration(
         resources: [URL] = [],
         extras: [String: String] = [:],
-        audience: String? = nil
+        audience: String? = nil,
+        redirectURI: URL? = nil
     ) throws -> RakomiAuthConfiguration {
         try RakomiAuthConfiguration(
-            redirectURI: redirect,
+            redirectURI: redirectURI ?? redirect,
             apiBaseURL: URL(string: "https://api.example.test")!,
             issuer: issuer,
             clientId: "client_app",
@@ -148,6 +149,50 @@ final class AuthorizationRequestParametersTests: XCTestCase {
     }
 
     // MARK: The authorization request
+
+    /// RFC 8252 §7.2: a claimed `https` redirect is sent as `redirect_uri` and
+    /// is the URI the browser session waits for (host and path, not a scheme).
+    func testAClaimedHttpsRedirectIsTheBrowserCallback() async throws {
+        let claimed = URL(string: "https://app.example.com/oauth/callback")!
+        let adapter = TestAdapter()
+        let auth = RakomiAuth(
+            configuration: try configuration(resources: [resource], redirectURI: claimed),
+            adapter: adapter
+        )
+        await auth.controller.seedAuthorizationServerMetadata(metadata())
+
+        await auth.signInWithBrowser()
+
+        let items = try queryItems(await adapter.lastBrowserURL)
+        XCTAssertEqual(items.first { $0.name == "redirect_uri" }?.value, claimed.absoluteString)
+        let callback = await adapter.lastCallbackURL
+        XCTAssertEqual(callback, claimed)
+    }
+
+    func testTheSignInSheetIsEphemeralByDefaultAndConfigurable() async throws {
+        let adapter = TestAdapter()
+        let auth = RakomiAuth(configuration: try configuration(), adapter: adapter)
+        await auth.controller.seedAuthorizationServerMetadata(metadata())
+        await auth.signInWithBrowser()
+        let byDefault = await adapter.lastPrefersEphemeral
+        XCTAssertEqual(byDefault, true)
+
+        let shared = TestAdapter()
+        let sharedAuth = RakomiAuth(
+            configuration: try RakomiAuthConfiguration(
+                redirectURI: redirect,
+                apiBaseURL: URL(string: "https://api.example.test")!,
+                issuer: issuer,
+                clientId: "client_app",
+                prefersEphemeralWebBrowserSession: false
+            ),
+            adapter: shared
+        )
+        await sharedAuth.controller.seedAuthorizationServerMetadata(metadata())
+        await sharedAuth.signIn(withProvider: .google)
+        let configured = await shared.lastPrefersEphemeral
+        XCTAssertEqual(configured, false)
+    }
 
     func testTheAuthorizationRequestCarriesTheResourceAndTheExtraParameters() async throws {
         let adapter = TestAdapter()
