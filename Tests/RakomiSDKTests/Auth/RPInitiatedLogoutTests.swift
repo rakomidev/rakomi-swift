@@ -9,19 +9,42 @@ import XCTest
 
 @testable import RakomiSDK
 
-/// Answers 200 `{}` for every request and records the URLs.
+/// Answers 200 `{}` for every request and records the URLs; the revocation
+/// endpoint answers the queued statuses first.
 private final class LogoutURLProtocol: URLProtocol {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var jwks = Data()
     nonisolated(unsafe) private static var seen: [URL] = []
     nonisolated(unsafe) private static var revokeFails = false
+    nonisolated(unsafe) private static var revokeStatuses: [Int] = []
+    nonisolated(unsafe) private static var revokeBodies: [String] = []
 
     static func reset(jwks: Data) {
         lock.lock()
         self.jwks = jwks
         seen = []
         revokeFails = false
+        revokeStatuses = []
+        revokeBodies = []
         lock.unlock()
+    }
+
+    /// The statuses the next revocation requests answer, in order.
+    static func answerRevocation(_ statuses: [Int]) {
+        lock.lock()
+        revokeStatuses = statuses
+        lock.unlock()
+    }
+
+    /// The form bodies of the revocation requests, in order.
+    static func revocationBodies() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return revokeBodies
+    }
+
+    static func revocationCount() -> Int {
+        requested().filter { $0.path == "/oauth/revoke" }.count
     }
 
     /// Make every revocation request fail at the transport.
@@ -41,14 +64,37 @@ private final class LogoutURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let url = request.url,
-            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [:])
-        else { return }
+        guard let url = request.url else { return }
+        let isRevoke = url.path == "/oauth/revoke"
+        var sent = request.httpBody ?? Data()
+        if sent.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buffer, maxLength: buffer.count)
+                if n <= 0 { break }
+                sent.append(buffer, count: n)
+            }
+            stream.close()
+        }
         Self.lock.lock()
         Self.seen.append(url)
         let body = url.path.hasSuffix("jwks.json") ? Self.jwks : Data("{}".utf8)
-        let fail = Self.revokeFails && url.path == "/oauth/revoke"
+        let fail = Self.revokeFails && isRevoke
+        var status = 200
+        if isRevoke {
+            Self.revokeBodies.append(String(decoding: sent, as: UTF8.self))
+            if !Self.revokeStatuses.isEmpty { status = Self.revokeStatuses.removeFirst() }
+        }
         Self.lock.unlock()
+        guard
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: status == 429 ? ["Retry-After": "0"] : [:]
+            )
+        else { return }
         if fail {
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
             return
@@ -82,7 +128,20 @@ private actor MintTimeAdapter: RakomiNativeAdapter {
     func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
     func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
     func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
-        let result = await inner.launchSystemBrowser(url: url, callbackURL: callbackURL, prefersEphemeral: prefersEphemeral)
+        let result = await inner.launchSystemBrowser(
+            url: url,
+            callbackURL: callbackURL,
+            prefersEphemeral: prefersEphemeral
+        )
+        if let returnState = returnsToApp {
+            // A logout page that returns to the app with `state`.
+            let sent =
+                URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "state" }?.value ?? ""
+            var back = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)!
+            back.queryItems = [URLQueryItem(name: "state", value: returnState ?? sent)]
+            return .success(callbackURL: back.url!)
+        }
         guard hangsBrowser else { return result }
         // A logout page that never returns: only a dismissal ends the call.
         return await withCheckedContinuation { pending = $0 }
@@ -93,6 +152,10 @@ private actor MintTimeAdapter: RakomiNativeAdapter {
         pending = nil
     }
     private(set) var hangsBrowser = false
+    /// When set, the browser returns to the app: with the `state` it was sent
+    /// (`.some(nil)`) or with the given one.
+    private(set) var returnsToApp: String?? = .none
+    func setReturnsToApp(state: String?) { returnsToApp = .some(state) }
     private(set) var dismissCount = 0
     private var pending: CheckedContinuation<BrowserAuthSessionResult, Never>?
     func setHangsBrowser(_ value: Bool) { hangsBrowser = value }
@@ -171,7 +234,9 @@ final class RPInitiatedLogoutTests: XCTestCase {
         postLogoutRedirect: URL?? = .none,
         apiBaseURL: String? = nil,
         storage: TestAdapter = TestAdapter(),
-        ephemeral: Bool = false
+        ephemeral: Bool = false,
+        revocationEndpoint: Bool = true,
+        seedMetadata: Bool = true
     ) async throws -> Harness {
         LogoutURLProtocol.reset(jwks: f.jwks)
         // The fixture tokens name `audience` as their `aud`, so it doubles as the
@@ -203,7 +268,20 @@ final class RPInitiatedLogoutTests: XCTestCase {
             revocationEndpoint: URL(string: "https://api.logout.test/oauth/revoke")!
         )
         metadata.endSessionEndpoint = endSessionEndpoint
-        await controller.seedAuthorizationServerMetadata(metadata)
+        if seedMetadata {
+            await controller.seedAuthorizationServerMetadata(
+                revocationEndpoint
+                    ? metadata
+                    : AuthorizationServerMetadata(
+                        issuer: metadata.issuer,
+                        authorizationEndpoint: metadata.authorizationEndpoint,
+                        tokenEndpoint: metadata.tokenEndpoint,
+                        revocationEndpoint: nil,
+                        endSessionEndpoint: endSessionEndpoint
+                    )
+            )
+        }
+        await controller.setSignOutBackoff([0.01, 0.01])
         return Harness(controller: controller, adapter: adapter, configuration: configuration, clientId: f.audience)
     }
 
@@ -585,5 +663,204 @@ final class RPInitiatedLogoutTests: XCTestCase {
         }
         let prodState = await prod.controller.currentState()
         guard case .authenticated = prodState else { return XCTFail("expected authenticated, got \(prodState)") }
+    }
+
+    // MARK: What sign-out reports
+
+    func testSignOutReportsBothEndsWhenTheLogoutPageReturns() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: f.happy)
+        await h.adapter.setReturnsToApp(state: nil)
+
+        let result = await h.controller.signOut()
+
+        XCTAssertEqual(result, SignOutResult(serverSession: .ended, browserSession: .ended))
+    }
+
+    func testALogoutPageReturningAnotherStateIsNotAnEnd() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: f.happy)
+        await h.adapter.setReturnsToApp(state: "forged")
+
+        let result = await h.controller.signOut()
+
+        XCTAssertEqual(result.browserSession, .notEnded(reason: "callback_mismatch"))
+    }
+
+    func testACancelledLogoutPageIsReported() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        let result = await h.controller.signOut()
+
+        XCTAssertEqual(result.browserSession, .notEnded(reason: "cancelled"))
+        XCTAssertEqual(result.serverSession, .ended)
+    }
+
+    func testATimedOutLogoutPageIsReported() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, endSessionTimeout: 0.2)
+        try await signInWithClient(h, f, idToken: f.happy)
+        await h.adapter.setHangsBrowser(true)
+
+        let result = await h.controller.signOut()
+
+        XCTAssertEqual(result.browserSession, .notEnded(reason: "timed_out"))
+    }
+
+    func testTheBrowserSkipsAreReportedNotSilent() async throws {
+        let f = try LogoutFixtures.load()
+
+        let noEndpoint = try await harness(f, endSessionEndpoint: nil)
+        try await signInWithClient(noEndpoint, f, idToken: f.happy)
+        let a = await noEndpoint.controller.signOut()
+        XCTAssertEqual(a.browserSession, .notEnded(reason: "end_session_endpoint_missing"))
+
+        let noIdToken = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(noIdToken, f, idToken: nil)
+        let b = await noIdToken.controller.signOut()
+        XCTAssertEqual(b.browserSession, .notEnded(reason: "id_token_missing"))
+
+        let notRequested = try await harness(f, endSessionEndpoint: endSession)
+        try await signInWithClient(notRequested, f, idToken: f.happy)
+        let c = await notRequested.controller.signOut(endBrowserSession: false)
+        XCTAssertEqual(c.browserSession, .notRequested)
+
+        let ephemeral = try await harness(f, endSessionEndpoint: endSession, ephemeral: true)
+        try await signInWithClient(ephemeral, f, idToken: f.happy)
+        let d = await ephemeral.controller.signOut()
+        XCTAssertEqual(d.browserSession, .notNeeded)
+    }
+
+    func testSigningOutWithNoSessionEndsNothingOnTheServer() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession)
+
+        let result = await h.controller.signOut()
+
+        XCTAssertEqual(result, SignOutResult(serverSession: .none, browserSession: .notNeeded))
+        XCTAssertEqual(LogoutURLProtocol.revocationCount(), 0)
+    }
+
+    // MARK: The revocation
+
+    /// The ephemeral sign-out ends the session by the revocation alone: the
+    /// request names the refresh token, its type and the client.
+    func testAnEphemeralSignOutRevokesTheStoredRefreshTokenOfTheClient() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, endSessionEndpoint: endSession, ephemeral: true)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        let result = await h.controller.signOut()
+
+        XCTAssertEqual(result, SignOutResult(serverSession: .ended, browserSession: .notNeeded))
+        let bodies = LogoutURLProtocol.revocationBodies()
+        XCTAssertEqual(bodies.count, 1)
+        let fields = Set((bodies.first ?? "").split(separator: "&").map(String.init))
+        XCTAssertTrue(fields.contains("token=rt_client"), bodies.first ?? "")
+        XCTAssertTrue(fields.contains("token_type_hint=refresh_token"), bodies.first ?? "")
+        let clientField = "client_id=" + (h.clientId.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
+        XCTAssertTrue(
+            fields.contains { $0.removingPercentEncoding == clientField.removingPercentEncoding },
+            bodies.first ?? ""
+        )
+    }
+
+    func testATransientRevocationFailureIsRetried() async throws {
+        for statuses in [[503, 200], [429, 200], [500, 502, 200]] {
+            let f = try LogoutFixtures.load()
+            let h = try await harness(f, ephemeral: true)
+            try await signInWithClient(h, f, idToken: f.happy)
+            LogoutURLProtocol.answerRevocation(statuses)
+
+            let result = await h.controller.signOut()
+
+            XCTAssertEqual(result.serverSession, .ended, "\(statuses)")
+            XCTAssertEqual(LogoutURLProtocol.revocationCount(), statuses.count, "\(statuses)")
+        }
+    }
+
+    func testARevocationThatKeepsFailingIsReported() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, ephemeral: true)
+        try await signInWithClient(h, f, idToken: f.happy)
+        LogoutURLProtocol.answerRevocation([503, 503, 503, 503])
+
+        let result = await h.controller.signOut()
+
+        guard case .notConfirmed(let error) = result.serverSession else {
+            return XCTFail("expected notConfirmed, got \(result.serverSession)")
+        }
+        XCTAssertEqual(error.httpStatus, 503)
+        XCTAssertEqual(error.code, .networkError)
+        XCTAssertEqual(LogoutURLProtocol.revocationCount(), 3, "one attempt and two retries")
+        for key in h.keys {
+            let value = await h.adapter.storageRead(key: key)
+            XCTAssertNil(value, "the local session ends whatever the server answers: \(key)")
+        }
+    }
+
+    func testARefusedRevocationIsReportedWithoutARetry() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, ephemeral: true)
+        try await signInWithClient(h, f, idToken: f.happy)
+        LogoutURLProtocol.answerRevocation([400])
+
+        let result = await h.controller.signOut()
+
+        guard case .notConfirmed(let error) = result.serverSession else {
+            return XCTFail("expected notConfirmed, got \(result.serverSession)")
+        }
+        XCTAssertEqual(error.httpStatus, 400)
+        XCTAssertEqual(LogoutURLProtocol.revocationCount(), 1)
+    }
+
+    func testAnOfflineRevocationIsRetriedThenReported() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, ephemeral: true)
+        try await signInWithClient(h, f, idToken: f.happy)
+        LogoutURLProtocol.failRevocation()
+
+        let result = await h.controller.signOut()
+
+        guard case .notConfirmed(let error) = result.serverSession else {
+            return XCTFail("expected notConfirmed, got \(result.serverSession)")
+        }
+        XCTAssertEqual(error.code, .networkError)
+        XCTAssertEqual(LogoutURLProtocol.revocationCount(), 3)
+    }
+
+    func testNoPublishedRevocationEndpointIsReportedNotGuessed() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, ephemeral: true, revocationEndpoint: false)
+        try await signInWithClient(h, f, idToken: f.happy)
+
+        let result = await h.controller.signOut()
+
+        guard case .notConfirmed(let error) = result.serverSession else {
+            return XCTFail("expected notConfirmed, got \(result.serverSession)")
+        }
+        XCTAssertEqual(error.redactedMessage, "revocation_endpoint_missing")
+        XCTAssertEqual(LogoutURLProtocol.revocationCount(), 0)
+    }
+
+    func testUnreadableDiscoveryIsRetriedThenReported() async throws {
+        let f = try LogoutFixtures.load()
+        let h = try await harness(f, ephemeral: true, seedMetadata: false)
+        try await signInWithClient(h, f, idToken: nil)
+
+        let result = await h.controller.signOut()
+
+        guard case .notConfirmed = result.serverSession else {
+            return XCTFail("expected notConfirmed, got \(result.serverSession)")
+        }
+        XCTAssertEqual(LogoutURLProtocol.revocationCount(), 0)
+        let discoveryReads = LogoutURLProtocol.requested().filter {
+            $0.path.hasSuffix("/.well-known/openid-configuration")
+        }.count
+        XCTAssertEqual(discoveryReads, 3, "discovery is retried like the revocation")
     }
 }
