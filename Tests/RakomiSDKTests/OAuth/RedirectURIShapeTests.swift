@@ -2,6 +2,7 @@
 // Flutter SDKs and the server's registration check.
 
 import XCTest
+
 @testable import RakomiSDK
 
 final class RedirectURIShapeTests: XCTestCase {
@@ -59,6 +60,9 @@ final class RedirectURIShapeTests: XCTestCase {
         "http://[::ffff:127.0.0.1]/cb",
         "http://127.0.0.1.evil.example/cb",
         "http://localhost.evil/cb",
+        "http://127.0.0.1@evil.example/cb",
+        "http://localhost@evil.example/cb",
+        "http://localhost./cb",
     ]
 
     func testAcceptsTheRegistrableShapes() {
@@ -76,6 +80,28 @@ final class RedirectURIShapeTests: XCTestCase {
     func testALookAlikeLoopbackHostIsRefused() {
         for uri in lookAlikeLoopback {
             XCTAssertNotNil(RedirectURIShape.error(for: uri), uri)
+        }
+    }
+
+    /// Every vendor namespace and handler prefix the rule lists, not a hand
+    /// table: each is refused by the vendor rule, a scheme of another domain
+    /// that merely contains one is not.
+    func testEveryListedVendorNamespaceAndPrefixIsRefused() {
+        XCTAssertFalse(RedirectURIShape.platformSchemeNamespaces.isEmpty)
+        XCTAssertFalse(RedirectURIShape.platformSchemeLabelPrefixes.isEmpty)
+        for namespace in RedirectURIShape.platformSchemeNamespaces {
+            XCTAssertTrue(RedirectURIShape.isPlatformReservedScheme(namespace), namespace)
+            XCTAssertTrue(
+                RedirectURIShape.error(for: "\(namespace).app:/x")?.contains("vendor") == true,
+                namespace
+            )
+            XCTAssertNil(RedirectURIShape.error(for: "com.example.\(namespace):/x"), namespace)
+        }
+        for prefix in RedirectURIShape.platformSchemeLabelPrefixes {
+            XCTAssertTrue(
+                RedirectURIShape.error(for: "\(prefix)x.example:/x")?.contains("vendor") == true,
+                prefix
+            )
         }
     }
 

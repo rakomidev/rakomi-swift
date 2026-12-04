@@ -211,6 +211,16 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
         XCTAssertEqual(err?.redactedMessage, "iss_mismatch")
     }
 
+    func testTwoIssValuesAreRefusedWhicheverComesFirst() async throws {
+        let encoded = tenantIssuer.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let err = try await callbackError(
+            issuer: tenantIssuer,
+            query: "&iss=\(encoded)&iss=https%3A%2F%2Fevil.example"
+        )
+        XCTAssertEqual(err?.redactedMessage, "iss_duplicate")
+        XCTAssertFalse(DiscoveryURLProtocol.requested().contains { $0.path == "/oauth/token" })
+    }
+
     func testAMissingIssIsRefusedWhenTheServerAnnouncesIt() async throws {
         let err = try await callbackError(issuer: tenantIssuer, query: "")
         XCTAssertEqual(err?.redactedMessage, "iss_missing")

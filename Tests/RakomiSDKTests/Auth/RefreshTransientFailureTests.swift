@@ -333,6 +333,53 @@ final class RefreshTransientFailureTests: XCTestCase {
         await assertSessionKept(h)
     }
 
+    /// A 401 rejecting the publishable key says the app is misconfigured, not
+    /// that the session is over: the session is kept and the error is
+    /// `invalidConfig`.
+    private let apiKeyRejectionBodies = [
+        #"{"type":"about:blank","status":401,"code":"auth/missing_api_key"}"#,
+        #"{"type":"about:blank","status":401,"code":"auth/invalid_api_key"}"#,
+        #"{"type":"about:blank","status":401,"code":"auth/api_key_disabled"}"#,
+        #"{"type":"about:blank","status":401,"code":"auth/api_key_expired"}"#,
+    ]
+
+    func testBearer401ApiKeyRejectionKeepsSessionAsInvalidConfig() async throws {
+        for body in apiKeyRejectionBodies {
+            let h = try await makeHarness([response(401, body: body)], fixtures: try TokenFixtures.load())
+            let err = try await expectRefreshError(h)
+            XCTAssertEqual(err.code, .invalidConfig, body)
+            XCTAssertEqual(err.httpStatus, 401, body)
+            await assertSessionKept(h)
+        }
+    }
+
+    /// The app reads the server's code of a refused key (here a plan limit, 403),
+    /// not a generic status message; the session is kept and nothing is retried.
+    func testOverPlanLimit403ReachesTheAppAsInvalidConfigWithItsCode() async throws {
+        for dpopBound in [false, true] {
+            let body = #"{"type":"about:blank","status":403,"code":"auth/api_key_over_plan_limit"}"#
+            let h = try await makeHarness([response(403, body: body)], fixtures: try TokenFixtures.load(), dpopBound: dpopBound)
+            let err = try await expectRefreshError(h)
+            XCTAssertEqual(err.code, .invalidConfig)
+            XCTAssertEqual(err.httpStatus, 403)
+            XCTAssertEqual(err.errorMessage, "api_key_over_plan_limit")
+            await assertSessionKept(h)
+            let calls = await h.transport.callCount()
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    func testDpopBound401ApiKeyRejectionKeepsSessionAndBinding() async throws {
+        for body in apiKeyRejectionBodies {
+            let h = try await makeHarness([response(401, body: body)], fixtures: try TokenFixtures.load(), dpopBound: true)
+            let err = try await expectRefreshError(h)
+            XCTAssertEqual(err.code, .invalidConfig, body)
+            await assertSessionKept(h)
+            let bound = await h.controller.currentDpopSession()?.isBound
+            XCTAssertEqual(bound, true, body)
+        }
+    }
+
     /// A 2xx means the server consumed the presented refresh token. Presenting
     /// it again would be a reuse, which revokes every session of the user, so an
     /// unreadable success ends the session locally and is never re-sent.
@@ -556,6 +603,33 @@ final class RefreshTransientFailureTests: XCTestCase {
         XCTAssertEqual(token, fixtures.happyToken)
         calls = await h.transport.callCount()
         XCTAssertEqual(calls, 2)
+    }
+
+    func testColdStartRefusedKeyKeepsTheSessionAndTheNextGetTokenTriesAgain() async throws {
+        let fixtures = try TokenFixtures.load()
+        let refused = response(403, body: #"{"type":"about:blank","status":403,"code":"auth/api_key_over_plan_limit"}"#)
+        let h = try await makeHarness([refused, refused, fixtures.okBody()], fixtures: fixtures)
+
+        await h.controller.hydrate()
+        let state = await h.controller.currentState()
+        guard case .error(let err) = state, err.code == .invalidConfig else {
+            return XCTFail("a refused key at cold start must surface invalidConfig, got \(state)")
+        }
+        await assertSessionKept(h)
+
+        // Still refused: the app sees the configuration error, not "no session".
+        do {
+            _ = try await h.controller.getToken()
+            XCTFail("a refused key produced a token")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.code, .invalidConfig)
+            XCTAssertEqual(err.errorMessage, "api_key_over_plan_limit")
+        }
+        // The key works again: the next getToken() hydrates and returns a token.
+        let token = try await h.controller.getToken()
+        XCTAssertEqual(token, fixtures.happyToken)
+        let presented = await h.transport.tokens()
+        XCTAssertEqual(presented, [storedRefreshToken, storedRefreshToken, storedRefreshToken])
     }
 
     func testColdStartDefinitiveRejectionSignsOut() async throws {

@@ -212,6 +212,10 @@ final class IdTokenClaimChecksTests: XCTestCase {
         try await assertRefused(idToken: try token(["exp": nil]), message: "id_token_exp_missing")
     }
 
+    func testAnAzpOfAnotherClientIsRefusedForASingleAudience() async throws {
+        try await assertRefused(idToken: try token(["azp": "other_client"]), message: "id_token_azp_mismatch")
+    }
+
     func testSeveralAudiencesNeedAnAzpNamingTheClient() async throws {
         let audiences = [clientId, "other_client"]
         try await assertRefused(idToken: try token(["aud": audiences]), message: "id_token_azp_mismatch")
