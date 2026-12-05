@@ -16,6 +16,13 @@
 
 API version: /v1
 
+## [0.6.1] - 2026-12-06
+
+API version: /v1
+
+Re-release of 0.6.0 with unchanged code: 0.6.0 was never tagged, so it was never available through
+Swift Package Manager. Upgrade from 0.5 straight to 0.6.1; `MIGRATION.md` (0.5 → 0.6) applies.
+
 ## [0.6.0] - 2026-12-05
 
 API version: /v1

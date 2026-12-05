@@ -4,7 +4,7 @@ Every minor release on the `0.x` line that changes the public API has a section 
 
 ## 0.5 → 0.6
 
-Update the package requirement to `from: "0.6.0"`.
+Update the package requirement to `from: "0.6.1"`.
 
 ### A claimed `https` redirect URI is a domain name on the default port
 
