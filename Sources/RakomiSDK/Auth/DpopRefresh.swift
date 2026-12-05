@@ -347,10 +347,8 @@ public enum DpopRefresh {
         // Genuine revocation/expiry (a bare 401, or a 4xx naming the grant or the
         // client as invalid, or one of the API's session-ending codes such as a
         // 403 `auth/user_blocked`) ⇒ full re-login.
-        if RefreshFailure.isDefinitiveRejection(
-            status: http.statusCode,
-            oauthError: RefreshFailure.oauthError(from: http.body)
-        ) {
+        let oauthError = RefreshFailure.oauthError(from: http.body)
+        if RefreshFailure.isDefinitiveRejection(status: http.statusCode, oauthError: oauthError) {
             return SdkError(
                 code: .refreshFailed,
                 reason: .invalidRefreshToken,
@@ -361,12 +359,7 @@ public enum DpopRefresh {
         // Any other rejection (for example a 403 with no session-ending code, which a proxy
         // in front of the API can produce) does not prove the session is over: it
         // is kept, and not retried automatically.
-        return SdkError(
-            code: .refreshFailed,
-            reason: .unknown,
-            errorMessage: "refresh_rejected_\(http.statusCode)",
-            httpStatus: http.statusCode
-        )
+        return RefreshFailure.keptSessionRejection(status: http.statusCode, oauthError: oauthError)
     }
 
     private static func proverUnavailable(_ message: String) -> SdkError {

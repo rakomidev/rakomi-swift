@@ -148,6 +148,16 @@ public struct SocialAuth: Sendable {
     }
 
     public func processCallback(callbackURL: URL, oneTimeId: String, expectedState: String) async throws {
+        // The answer must arrive at the redirect URI this flow sent: same
+        // scheme, host, port and path (the browser matches a private-use
+        // callback on its scheme alone).
+        guard RedirectURIMatch.matches(callbackURL, redirectURI: controller.configuration.redirectURI) else {
+            throw SdkError(
+                code: .oauthCallbackError,
+                reason: .oauthRedirectMismatch,
+                errorMessage: "callback_redirect_mismatch"
+            )
+        }
         guard let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
             throw SdkError(
                 code: .oauthCallbackError,
@@ -164,6 +174,14 @@ public struct SocialAuth: Sendable {
         // `iss` on every authorization response gets no answer without it.
         let configuration = controller.configuration
         let metadata = try await controller.authorizationServerMetadata()
+        if items.filter({ $0.name == "iss" }).count > 1 {
+            // Two `iss` values: which one the response means is not decidable.
+            throw SdkError(
+                code: .oauthCallbackError,
+                reason: .oauthStateMismatch,
+                errorMessage: "iss_duplicate"
+            )
+        }
         if let iss = getter("iss") {
             guard AuthorizationServerMetadata.sameIssuer(iss, configuration.issuer.absoluteString) else {
                 throw SdkError(

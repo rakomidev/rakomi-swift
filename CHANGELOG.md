@@ -14,6 +14,93 @@
 
 ## [Unreleased]
 
+API version: /v1
+
+## [0.6.0] - 2026-12-05
+
+API version: /v1
+
+This release contains breaking changes; see `MIGRATION.md` for the 0.5 → 0.6 upgrade steps.
+
+### Added
+
+- `signOut(endBrowserSession:)` returns a `SignOutResult` (`@discardableResult`):
+  `serverSession` is `.ended` when the server confirmed the end, `.notConfirmed(SdkError)` when
+  it could not, `.none` without a session; `browserSession` is `.ended`, `.notRequested`,
+  `.notNeeded` (ephemeral sheet) or `.notEnded(reason:)`. A skipped end-session sheet (no
+  published `end_session_endpoint`, discovery unavailable, cancelled, timed out, a returned
+  `state` that does not match) is reported instead of passing silently.
+
+### Changed
+
+- **Breaking:** a claimed `https` `redirectURI` or `postLogoutRedirectURI` must name a dotted DNS
+  name an app can claim, on the default port: `localhost` and names below it, IP literals,
+  single-label hosts and any explicit port are refused with `redirect_uri_scheme_forbidden`, as
+  user information already was. Universal Links are associated with such a domain only.
+- The URL the browser returns must be the `redirectURI` the flow sent (scheme, host, port and
+  path); another one fails the sign-in with `callback_redirect_mismatch` before the state is
+  consumed. `ASWebAuthenticationSession` matches a private-use callback on its scheme alone.
+- Sign-out retries the revocation (and the first-party logout) twice on a transport failure, a 429
+  or a 5xx, honouring a `Retry-After` up to five seconds, and retries reading the discovery
+  document the same way. A revocation it still cannot confirm is reported in `SignOutResult`
+  instead of being ignored after the local token is deleted.
+- An ID token whose `azp` names another client is refused when `aud` names a single party too (it
+  already was with several audiences).
+- **Breaking:** the host of a claimed `https` redirect URI is checked as the URI is sent: a
+  percent-encoded host is refused with `redirect_uri_scheme_forbidden`. A Unicode host is accepted
+  in its `xn--` form, which is how Foundation writes it.
+
+### Fixed
+
+- Sign-out ends the hosted login also when the stored session holds no ID token (a refresh that
+  returned none, a session stored before 0.3.0 kept one): the end-session sheet opens with
+  `client_id`, `post_logout_redirect_uri` and `state`, and adds `id_token_hint` only when an
+  ID token is kept (OpenID Connect RP-Initiated Logout 1.0 §2). Before, 0.3.0 to 0.5.0 skipped the
+  sheet silently, the browser kept the login, and the next sign-in completed without a prompt.
+  Security record `SEC.SDK.CR-END-SESSION-NO-ID-TOKEN` (Low).
+
+- A sign-in whose tokens fail verification no longer touches the live session: the session is
+  replaced only once the new tokens verified. Before, a refresh of the live session in flight was
+  treated as ended (its rotated tokens ended on the server, the consumed refresh token left in
+  storage), and the next refresh was a reuse that revoked every session of the user.
+  Only an explicit sign-out while the new tokens verify refuses the sign-in
+  (`session_ended_during_sign_in`); the previous session ending on its own refresh meanwhile
+  does not. The local end of the previous session (a refused refresh, or a hydration ending a
+  session it cannot use, from its first read of the stored session) finishes before the new
+  session is written, so it neither deletes nor revokes anything of the new one.
+
+- A refresh that never answered (a sign-out stopped waiting for it) is no longer shared with the
+  next session: that session's refresh sends its own request.
+
+- `signOut()` no longer waits for a refresh that has sent nothing yet (one at the biometric prompt
+  or in a Retry-After pause) because an earlier refresh of the session sent its token; it
+  reported `refresh_outcome_unknown` after the wait although no token was in flight.
+
+- A refresh refused for the publishable key (`missing_api_key`, `invalid_api_key`,
+  `api_key_disabled`, `api_key_expired`, `api_key_over_plan_limit`, …) keeps the session and
+  throws `invalidConfig`, with `httpStatus` and the server's code as `errorMessage`; it no longer
+  ends the session as if the refresh token were revoked. At hydration the state is
+  `.error(invalidConfig)` and the next `getToken()` hydrates again (it threw `no_session` until
+  the app restarted).
+
+- A `Retry-After` holds back only the session it was answered for: an answer about a session
+  that a sign-in has replaced no longer holds the new session's refreshes, and a sign-in clears a
+  hold left by the previous session (before, the new session's refreshes threw the old error until
+  the pause ended).
+
+- An authorization response with two `iss` values is refused (`iss_duplicate`). Hydration that
+  finds no stored token reports one `signedOut`, not two.
+
+- `signOut()` waits only for a refresh that sent its token, and at most 10 s; a refresh whose outcome
+  is unknown after the session ended (transport failure, 5xx, retries spent) makes the end
+  `.notConfirmed` (`refresh_outcome_unknown`), and no retry presents the token after a sign-out
+  started. A sign-in that a sign-out overtakes while it verifies or stores its tokens publishes
+  nothing and ends the tokens it got (`session_ended_during_sign_in`).
+
+- `signOut()` waits for a refresh in flight: the tokens the server rotated to are ended, and
+  `SignOutResult.serverSession` is `.ended` only when that end was confirmed too
+  (`.notConfirmed` otherwise). No refresh starts while a sign-out runs.
+
 ## [0.5.0] - 2026-12-03
 
 API version: /v1

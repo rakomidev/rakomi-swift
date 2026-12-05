@@ -31,6 +31,14 @@ let jwksCacheTTL: TimeInterval = 24 * 60 * 60
 /// Refresh retry backoff envelope: 2s, 8s, 30s. Matches RN/Flutter SDK.
 let refreshBackoffSeconds: [TimeInterval] = [2, 8, 30]
 
+/// Delays between attempts at ending the server session at sign-out after a
+/// transient failure (offline, 429, 5xx): two retries, short enough that a
+/// sign-out button does not hang. Matches RN/Flutter SDK.
+let signOutBackoffSeconds: [TimeInterval] = [0.5, 2]
+
+/// Upper bound on a server-supplied `Retry-After` honoured during sign-out.
+let signOutMaxRetryAfter: TimeInterval = 5
+
 /// Maximum absolute clock-skew (±5 min) accepted before falling back to
 /// online verification. Defense against spoofed device clocks.
 let maxAcceptableClockSkew: TimeInterval = 5 * 60
@@ -47,7 +55,7 @@ let pkceVerifierBytes: Int = 32
 let oauthStateBytes: Int = 32
 
 /// SDK version exposed to USER-AGENT and SBOM components.
-let rakomiSDKVersion: String = "0.5.0"
+let rakomiSDKVersion: String = "0.6.0"
 
 /// Storage namespace prefix. v1 is reserved for future migration.
 let storageNamespace: String = "rakomi.v1"

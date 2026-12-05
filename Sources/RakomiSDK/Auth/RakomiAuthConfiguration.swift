@@ -198,7 +198,9 @@ public struct RakomiAuthConfiguration: Sendable {
     ///   - neither a `publishableKey` nor a `clientId` (`publishable_key_or_client_id_required`)
     ///   - an empty `publishableKey` (`publishable_key_empty`)
     ///   - `redirectURI.scheme` in {http, javascript, data, file, vbscript, about}, or
-    ///     an `https` URI on a loopback or `localhost` host or with user information
+    ///     an `https` URI whose host is not a dotted DNS name an app can claim
+    ///     (`localhost`, an IP literal, a single label) or that carries a port or
+    ///     user information
     ///     (`redirect_uri_scheme_forbidden`), and the same for `postLogoutRedirectURI`
     ///   - an `https` `redirectURI` or `postLogoutRedirectURI` on an OS without
     ///     `https` callbacks for `ASWebAuthenticationSession` (before iOS 17.4,
@@ -474,22 +476,39 @@ public struct RakomiAuthConfiguration: Sendable {
     }
 
     /// Accepted native redirect URIs: a claimed `https` URI (RFC 8252 §7.2)
-    /// on a host that is not loopback or `localhost` and without user
-    /// information, or any scheme BUT `http`, `javascript`, `data`, `file`,
-    /// `vbscript`, `about` (the reverse-DNS private-use rule is
+    /// on a host that is a dotted DNS name the app can claim (not `localhost`
+    /// or a name below it, not an IP literal), with no port and no user
+    /// information, or any scheme BUT `http`, `javascript`, `data`,
+    /// `file`, `vbscript`, `about` (the reverse-DNS private-use rule is
     /// `RedirectURIShape`'s). A native app never receives a plain `http`
-    /// redirect, and a loopback `https` host is no domain an app can claim.
+    /// redirect; Universal Links and App Links are associated with a domain on
+    /// the default port only.
     static func isAcceptableRedirectScheme(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return false }
         if scheme == "https" {
-            guard let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil
+            guard let host = url.host, !host.isEmpty, url.user == nil, url.password == nil, url.port == nil,
+                !url.absoluteString.contains("\\")
             else { return false }
-            return !isLoopbackHost(host)
+            // The host as the URI is sent (`absoluteString`): `URL.host` decodes a
+            // percent-encoded host. Foundation already writes a Unicode host in
+            // its ASCII (`xn--`) form, the only form the React Native and Flutter
+            // guards accept.
+            _ = host
+            return isClaimableDNSName(writtenAuthority(url.absoluteString))
         }
         let banned: Set<String> = [
             "http", "javascript", "data", "file", "vbscript", "about",
         ]
         return !banned.contains(scheme)
+    }
+
+    /// The authority of an absolute URI string as written: between `://` and
+    /// the first `/`, `?` or `#`.
+    static func writtenAuthority(_ raw: String) -> String {
+        guard let start = raw.range(of: "://") else { return "" }
+        let rest = raw[start.upperBound...]
+        let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+        return String(rest[..<end])
     }
 
     /// True iff `url` is a claimed `https` callback.
@@ -504,13 +523,25 @@ public struct RakomiAuthConfiguration: Sendable {
         return false
     }
 
-    /// `localhost` (or a name below it), an IPv4 `127.x.x.x` address or `::1`.
-    private static func isLoopbackHost(_ host: String) -> Bool {
-        let bare = host.hasSuffix(".") ? String(host.dropLast()) : host
-        if bare == "localhost" || bare.hasSuffix(".localhost") { return true }
-        if bare == "::1" || bare == "[::1]" { return true }
-        let octets = bare.split(separator: ".", omittingEmptySubsequences: false)
-        return octets.count == 4 && octets[0] == "127" && octets.allSatisfy { Int($0) != nil }
+    /// True iff `host` is a DNS name of at least two labels (one trailing
+    /// root dot dropped) of ASCII letters, digits and inner hyphens, whose last
+    /// label is not all digits (an IPv4 literal) and that is not `localhost`
+    /// or below it. An IPv6 literal, a single label (`intranet`) and an empty
+    /// host are refused: no app can claim them.
+    static func isClaimableDNSName(_ host: String) -> Bool {
+        var name = host.lowercased()
+        if name.hasSuffix(".") { name.removeLast() }
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        let wellFormed = labels.allSatisfy { label in
+            !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-"
+                && label.unicodeScalars.allSatisfy { c in
+                    ("a"..."z").contains(c) || ("0"..."9").contains(c) || c == "-"
+                }
+        }
+        guard wellFormed, let last = labels.last else { return false }
+        if last.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }) { return false }
+        return last != "localhost"
     }
 
     /// The key this configuration is registered under (`RakomiAuth.instance(for:)`):
