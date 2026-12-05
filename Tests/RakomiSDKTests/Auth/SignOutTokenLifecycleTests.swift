@@ -35,12 +35,24 @@ private final class LifecycleURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var jwks = Data()
     nonisolated(unsafe) private static var seen: [(path: String, body: String)] = []
     nonisolated(unsafe) static var timeline = Timeline()
+    /// A revocation of this token is refused (400).
+    nonisolated(unsafe) private static var refusedRevocation: String?
+    /// When set, a JWKS answer waits for it (a token verification in progress).
+    nonisolated(unsafe) static var jwksGate: DispatchSemaphore?
 
     static func reset(jwks: Data, timeline: Timeline) {
         lock.lock()
         self.jwks = jwks
         self.timeline = timeline
         seen = []
+        refusedRevocation = nil
+        jwksGate = nil
+        lock.unlock()
+    }
+
+    static func refuseRevocation(of token: String) {
+        lock.lock()
+        refusedRevocation = token
         lock.unlock()
     }
 
@@ -54,19 +66,42 @@ private final class LifecycleURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let url = request.url,
-            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [:])
-        else { return }
+        guard let url = request.url else { return }
         let body = String(decoding: Self.bodyData(of: request), as: UTF8.self)
+        Self.lock.lock()
+        let refused =
+            url.path == "/oauth/revoke"
+            && Self.refusedRevocation.map { body.contains("token=\($0)") } == true
+        Self.lock.unlock()
+        guard
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: refused ? 400 : 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [:]
+            )
+        else { return }
         Self.lock.lock()
         Self.seen.append((url.path, body))
         let payload = url.path.hasSuffix("jwks.json") ? Self.jwks : Data("{}".utf8)
         let timeline = Self.timeline
+        let gate = url.path.hasSuffix("jwks.json") ? Self.jwksGate : nil
         Self.lock.unlock()
         if !url.path.hasSuffix("jwks.json") { timeline.append("request:\(url.path)") }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: payload)
-        client?.urlProtocolDidFinishLoading(self)
+        let deliver = { [self] in
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: payload)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        if let gate {
+            // Held without blocking the loading thread: other requests keep flowing.
+            DispatchQueue.global().async {
+                gate.wait()
+                deliver()
+            }
+        } else {
+            deliver()
+        }
     }
 
     override func stopLoading() {}
@@ -100,7 +135,26 @@ private actor TimelineAdapter: RakomiNativeAdapter {
         self.refreshKey = refreshKey
     }
 
-    func storageRead(key: String) async -> String? { await inner.storageRead(key: key) }
+    func storageRead(key: String) async -> String? {
+        if key == refreshKey, let left = refreshReadsBeforeHold {
+            if left == 0 {
+                refreshReadsBeforeHold = nil
+                await withCheckedContinuation { readGate = $0 }
+            } else {
+                refreshReadsBeforeHold = left - 1
+            }
+        }
+        return await inner.storageRead(key: key)
+    }
+    /// Reads of the refresh token answered at once before one is held (nil: none is held).
+    private var refreshReadsBeforeHold: Int?
+    private var readGate: CheckedContinuation<Void, Never>?
+    func holdRefreshRead(after reads: Int) { refreshReadsBeforeHold = reads }
+    func isHoldingRead() -> Bool { readGate != nil }
+    func releaseRead() {
+        readGate?.resume()
+        readGate = nil
+    }
     func storageWrite(key: String, value: String) async -> StorageWriteResult {
         await inner.storageWrite(key: key, value: value)
     }
@@ -117,7 +171,26 @@ private actor TimelineAdapter: RakomiNativeAdapter {
         await inner.launchSystemBrowser(url: url, callbackURL: callbackURL, prefersEphemeral: prefersEphemeral)
     }
     func biometricAvailable() async -> Bool { true }
-    func requestBiometric(reason: String) async -> BiometricResult { .success }
+    /// Prompts answered at once before one is held (nil: none is held).
+    private var promptsBeforeHold: Int?
+    private var biometricGate: CheckedContinuation<Void, Never>?
+    func holdBiometric(after prompts: Int) { promptsBeforeHold = prompts }
+    func isHoldingBiometric() -> Bool { biometricGate != nil }
+    func releaseBiometric() {
+        biometricGate?.resume()
+        biometricGate = nil
+    }
+    func requestBiometric(reason: String) async -> BiometricResult {
+        if let left = promptsBeforeHold {
+            if left == 0 {
+                promptsBeforeHold = nil
+                await withCheckedContinuation { biometricGate = $0 }
+            } else {
+                promptsBeforeHold = left - 1
+            }
+        }
+        return .success
+    }
     func supportsNativePasskey() async -> Bool { false }
     nonisolated var connectivityStream: AsyncStream<ConnectivityState> { inner.connectivityStream }
     nonisolated var lifecycleStream: AsyncStream<AppLifecycleEvent> { inner.lifecycleStream }
@@ -130,11 +203,17 @@ private actor GatedRefreshTransport: DpopRefreshTransport {
     private var answer: DpopRefreshHTTPResult
     private var gate: CheckedContinuation<Void, Never>?
     private let holds: Bool
+    /// Only the first request is held; later ones are answered at once.
+    private let holdsFirstOnly: Bool
+    /// After the gate opens, the request fails without an answer (a transport failure).
+    private let failsAfterRelease: Bool
     private(set) var presented: [String] = []
 
-    init(answer: DpopRefreshHTTPResult, holds: Bool) {
+    init(answer: DpopRefreshHTTPResult, holds: Bool, holdsFirstOnly: Bool = false, failsAfterRelease: Bool = false) {
         self.answer = answer
         self.holds = holds
+        self.holdsFirstOnly = holdsFirstOnly
+        self.failsAfterRelease = failsAfterRelease
     }
 
     func sendRefresh(
@@ -143,9 +222,10 @@ private actor GatedRefreshTransport: DpopRefreshTransport {
         dpopProof: String?
     ) async throws -> DpopRefreshHTTPResult {
         presented.append(refreshToken)
-        if holds {
+        if holds, !holdsFirstOnly || presented.count == 1 {
             await withCheckedContinuation { gate = $0 }
         }
+        if failsAfterRelease { throw URLError(.networkConnectionLost) }
         return answer
     }
 
@@ -230,7 +310,8 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         storedRefresh: String = "rt_stored",
         clientSession: Bool = true,
         transport: GatedRefreshTransport? = nil,
-        endSessionEndpoint: URL? = nil
+        endSessionEndpoint: URL? = nil,
+        requireBiometricUnlock: Bool = false
     ) async throws -> Harness {
         let timeline = Timeline()
         LifecycleURLProtocol.reset(jwks: f.jwks, timeline: timeline)
@@ -243,7 +324,10 @@ final class SignOutTokenLifecycleTests: XCTestCase {
             clientId: f.audience,
             // The end-session sheet opens only for a shared (non-ephemeral) browser session.
             prefersEphemeralWebBrowserSession: false,
-            audience: f.audience
+            // With the lock on, every refresh prompts.
+            freshAuthWindow: requireBiometricUnlock ? 0 : defaultFreshAuthWindow,
+            audience: f.audience,
+            requireBiometricUnlock: requireBiometricUnlock
         )
         let adapter = TimelineAdapter(
             at: f.mintedAt,
@@ -422,6 +506,15 @@ final class SignOutTokenLifecycleTests: XCTestCase {
 
     // MARK: (4) A refresh that outlives its session
 
+    /// Until the sign-out has started (its epoch moved), deterministically.
+    private func waitUntilSignOutStarted(_ controller: RakomiAuthController, since before: UInt64) async throws {
+        for _ in 0..<2000 {
+            if await controller.sessionEpochForTesting != before { return }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        XCTFail("the sign-out never started")
+    }
+
     private func waitUntilHolding(_ transport: GatedRefreshTransport) async throws {
         for _ in 0..<500 {
             if await transport.isHolding() { return }
@@ -443,10 +536,15 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         }
         try await waitUntilHolding(transport)
 
-        await controller.signOut(endBrowserSession: false)
+        // The sign-out waits for the answer of the refresh in flight.
+        let epochBefore = await controller.sessionEpochForTesting
+        let signOut = Task { await controller.signOut(endBrowserSession: false) }
+        try await waitUntilSignOutStarted(controller, since: epochBefore)
         await transport.release()
+        let result = await signOut.value
         let outcome = await refresh.value
 
+        XCTAssertEqual(result.serverSession, .ended)
         guard case .failure(let error) = outcome else {
             return XCTFail("a refresh that outlived its session must fail, got \(outcome)")
         }
@@ -471,8 +569,11 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         }
         try await waitUntilHolding(transport)
 
-        await controller.signOut(endBrowserSession: false)
+        let epochBefore = await controller.sessionEpochForTesting
+        let signOut = Task { await controller.signOut(endBrowserSession: false) }
+        try await waitUntilSignOutStarted(controller, since: epochBefore)
         await transport.release()
+        _ = await signOut.value
         let outcome = await refresh.value
 
         guard case .failure = outcome else { return XCTFail("expected a failed refresh, got \(outcome)") }
@@ -483,5 +584,398 @@ final class SignOutTokenLifecycleTests: XCTestCase {
             1,
             "the session the rotation created was not ended"
         )
+    }
+
+    func testTheRotatedTokenOfALateRefreshThatCannotBeRevokedMakesTheEndNotConfirmed() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: true
+        )
+        let h = try await harness(f, transport: transport)
+        LifecycleURLProtocol.refuseRevocation(of: "rt_rotated")
+        let controller = h.controller
+        let refresh = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        try await waitUntilHolding(transport)
+
+        let epochBefore = await controller.sessionEpochForTesting
+        let signOut = Task { await controller.signOut(endBrowserSession: false) }
+        try await waitUntilSignOutStarted(controller, since: epochBefore)
+        await transport.release()
+        let result = await signOut.value
+        _ = await refresh.value
+
+        guard case .notConfirmed = result.serverSession else {
+            return XCTFail("the rotated session was not ended, yet reported \(result.serverSession)")
+        }
+    }
+
+    func testARefreshThatNeverAnswersDoesNotHoldTheSignOut() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: true
+        )
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        await controller.setSignOutRefreshWait(0.05)
+        let refresh = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        try await waitUntilHolding(transport)
+
+        let result = await controller.signOut(endBrowserSession: false)
+
+        guard case .notConfirmed(let error) = result.serverSession else {
+            return XCTFail("a refresh whose answer never came was reported \(result.serverSession)")
+        }
+        XCTAssertEqual(error.errorMessage, "refresh_outcome_unknown")
+        await transport.release()
+        _ = await refresh.value
+        await assertNothingStored(h)
+    }
+
+    func testARefreshThatSentNothingYetDoesNotHoldTheSignOutAfterAnEarlierRefreshSentItsToken() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: false
+        )
+        let h = try await harness(f, transport: transport, requireBiometricUnlock: true)
+        let controller = h.controller
+        await controller.setSignOutRefreshWait(5)
+        // An earlier refresh of this session sent its token and was answered.
+        _ = try await controller.refresh(force: true)
+        // The next one waits at the biometric prompt: it has sent nothing.
+        await h.adapter.holdBiometric(after: 0)
+        let refresh = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        for _ in 0..<500 where !(await h.adapter.isHoldingBiometric()) {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+
+        let started = Date()
+        let result = await controller.signOut(endBrowserSession: false)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4, "the sign-out waited for a refresh that sent nothing")
+        XCTAssertEqual(result.serverSession, .ended)
+        await h.adapter.releaseBiometric()
+        _ = await refresh.value
+        let presented = await transport.presented
+        XCTAssertEqual(presented, ["rt_stored"], "the held refresh presented a token after the sign-out")
+    }
+
+    func testARefreshThatNeverAnsweredIsNotSharedWithTheNextSessionNorHoldsItsSignOut() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: true,
+            holdsFirstOnly: true
+        )
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        await controller.setSignOutRefreshWait(0.05)
+        let hung = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        try await waitUntilHolding(transport)
+        let first = await controller.signOut(endBrowserSession: false)
+        guard case .notConfirmed = first.serverSession else {
+            return XCTFail("a refresh whose answer never came was reported \(first.serverSession)")
+        }
+
+        try await controller.completeSignIn(
+            accessToken: f.happy,
+            refreshToken: "rt_next",
+            expiresIn: 900,
+            oauthClientId: f.audience
+        )
+        await controller.setSignOutRefreshWait(2)
+        let next = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        for _ in 0..<500 where await transport.presented.count < 2 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let presented = await transport.presented
+        XCTAssertEqual(presented, ["rt_stored", "rt_next"], "the new session's refresh was not sent")
+
+        let started = Date()
+        let second = await controller.signOut(endBrowserSession: false)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5, "the sign-out waited for the old session's refresh")
+        XCTAssertEqual(second.serverSession, .ended)
+        await transport.release()
+        _ = await hung.value
+        _ = await next.value
+    }
+
+    func testARefreshWhoseOutcomeIsUnknownAfterSignOutIsNotConfirmedAndNeverRetried() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: true,
+            failsAfterRelease: true
+        )
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        await controller.setRefreshBackoff([0, 0])
+        let refresh = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        try await waitUntilHolding(transport)
+
+        let signOut = Task { await controller.signOut(endBrowserSession: false) }
+        // The sign-out has started (its epoch moved) once its revocation is on the wire.
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/oauth/revoke").isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        await transport.release()
+        let result = await signOut.value
+        _ = await refresh.value
+
+        guard case .notConfirmed(let error) = result.serverSession else {
+            return XCTFail("an unknown refresh outcome was reported \(result.serverSession)")
+        }
+        XCTAssertEqual(error.errorMessage, "refresh_outcome_unknown")
+        let presented = await transport.presented
+        XCTAssertEqual(presented, ["rt_stored"], "the token was presented again after the sign-out started")
+    }
+
+    func testAFailedSignInLeavesTheLiveSessionAndItsRefreshAlone() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: true
+        )
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        let refresh = Task { () -> Result<Session, Error> in
+            do { return .success(try await controller.refresh(force: true)) } catch { return .failure(error) }
+        }
+        try await waitUntilHolding(transport)
+
+        do {
+            try await controller.completeSignIn(
+                accessToken: f.issWrong,
+                refreshToken: "rt_refused",
+                expiresIn: 900,
+                oauthClientId: f.audience
+            )
+            XCTFail("a token that fails verification was accepted")
+        } catch {}
+        await transport.release()
+        let refreshed = await refresh.value
+
+        guard case .success(let session) = refreshed else {
+            return XCTFail("the live session's refresh was ended by a failed sign-in: \(refreshed)")
+        }
+        XCTAssertEqual(session.refreshToken, "rt_rotated")
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertEqual(stored, "rt_rotated", "the consumed refresh token stayed stored")
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertFalse(revoked.contains { $0.contains("token=rt_rotated") }, "the live session was revoked: \(revoked)")
+    }
+
+    func testASignOutWhileTheSignInVerifiesItsTokenLeavesNoSession() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f, storedRefresh: "rt_old")
+        let gate = DispatchSemaphore(value: 0)
+        LifecycleURLProtocol.jwksGate = gate
+        let controller = h.controller
+        let signIn = Task { () -> Error? in
+            do {
+                try await controller.completeSignIn(
+                    accessToken: f.happy,
+                    refreshToken: "rt_new",
+                    expiresIn: 900,
+                    oauthClientId: f.audience
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/.well-known/jwks.json").isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertFalse(
+            LifecycleURLProtocol.requests("/.well-known/jwks.json").isEmpty,
+            "substrate: the sign-in never verified"
+        )
+
+        _ = await controller.signOut(endBrowserSession: false)
+        gate.signal()
+        let error = await signIn.value
+
+        XCTAssertEqual((error as? SdkError)?.errorMessage, "session_ended_during_sign_in")
+        await assertNothingStored(h)
+        await assertSignedOut(h)
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertTrue(revoked.contains { $0.contains("token=rt_new") }, "the issued token was not revoked: \(revoked)")
+    }
+
+    func testThePreviousSessionEndingOnItsOwnRefreshWhileTheSignInVerifiesDoesNotRefuseTheSignIn() async throws {
+        let f = try Fixtures.load()
+        let refused = DpopRefreshHTTPResult(
+            statusCode: 400,
+            body: Data(#"{"error":"invalid_grant"}"#.utf8),
+            dpopNonce: nil,
+            useDpopNonceChallenge: false,
+            dpopProofRejected: false
+        )
+        let transport = GatedRefreshTransport(answer: refused, holds: false)
+        let h = try await harness(f, storedRefresh: "rt_old", transport: transport)
+        let gate = DispatchSemaphore(value: 0)
+        LifecycleURLProtocol.jwksGate = gate
+        let controller = h.controller
+        let signIn = Task { () -> Error? in
+            do {
+                try await controller.completeSignIn(
+                    accessToken: f.happy,
+                    refreshToken: "rt_new",
+                    expiresIn: 900,
+                    oauthClientId: f.audience
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/.well-known/jwks.json").isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertFalse(
+            LifecycleURLProtocol.requests("/.well-known/jwks.json").isEmpty,
+            "substrate: the sign-in never verified"
+        )
+
+        // The previous session's refresh is refused definitively: that session ends locally.
+        _ = try? await controller.refresh(force: true)
+        let presented = await transport.presented
+        XCTAssertEqual(presented, ["rt_old"], "substrate: the previous session never refreshed")
+        let cleared = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertNil(cleared, "substrate: the previous session did not end")
+        gate.signal()
+        let error = await signIn.value
+
+        XCTAssertNil(error, "the sign-in was refused: \(String(describing: error))")
+        let state = await controller.currentState()
+        guard case .authenticated = state else { return XCTFail("expected authenticated, got \(state)") }
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertEqual(stored, "rt_new")
+        let client = await h.adapter.storageRead(key: h.clientKey)
+        XCTAssertEqual(client, h.clientId)
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertFalse(revoked.contains { $0.contains("token=rt_new") }, "the new session was revoked: \(revoked)")
+    }
+
+    // MARK: A Retry-After belongs to the session it was answered for
+
+    private func busy() -> DpopRefreshHTTPResult {
+        DpopRefreshHTTPResult(
+            statusCode: 503,
+            body: Data(#"{"error":"temporarily_unavailable"}"#.utf8),
+            dpopNonce: nil,
+            useDpopNonceChallenge: false,
+            dpopProofRejected: false,
+            retryAfter: "60"
+        )
+    }
+
+    func testARetryAfterAnsweredToTheOldSessionAfterASignInDoesNotHoldTheNewSession() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(answer: busy(), holds: true, holdsFirstOnly: true)
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        let old = Task { () -> Error? in
+            do { _ = try await controller.refresh(force: true); return nil } catch { return error }
+        }
+        try await waitUntilHolding(transport)
+        try await controller.completeSignIn(accessToken: f.happy, refreshToken: "rt_new", expiresIn: 900, oauthClientId: f.audience)
+        await transport.release()
+        _ = await old.value
+
+        _ = try? await controller.refresh(force: true)
+        let presented = await transport.presented
+        XCTAssertEqual(presented, ["rt_stored", "rt_new"], "the new session's refresh was held by the old session's Retry-After")
+    }
+
+    func testARetryAfterHoldOfThePreviousSessionEndsWithASignIn() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(answer: busy(), holds: false)
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        do {
+            _ = try await controller.refresh(force: true)
+            XCTFail("a 503 refreshed")
+        } catch {
+            XCTAssertEqual((error as? SdkError)?.retryAfter, 60)
+        }
+        // Held: the previous session sends nothing inside the pause.
+        _ = try? await controller.refresh(force: true)
+        let held = await transport.presented
+        XCTAssertEqual(held, ["rt_stored"], "substrate: the Retry-After did not hold")
+
+        try await controller.completeSignIn(accessToken: f.happy, refreshToken: "rt_new", expiresIn: 900, oauthClientId: f.audience)
+        _ = try? await controller.refresh(force: true)
+        let presented = await transport.presented
+        XCTAssertEqual(presented, ["rt_stored", "rt_new"], "the new session's refresh was held by the previous session's Retry-After")
+    }
+
+    // MARK: A hydration ending the previous session while a sign-in verifies
+
+    func testASignInWaitsForAHydrationThatIsEndingThePreviousSession() async throws {
+        let f = try Fixtures.load()
+        // The stored session refreshes to tokens that fail verification: hydration ends it.
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.issWrong, refreshToken: "rt_rotated"),
+            holds: false
+        )
+        let h = try await harness(f, transport: transport)
+        let controller = h.controller
+        // Hold the end's read of the stored session (the refresh's own read is the first).
+        await h.adapter.holdRefreshRead(after: 1)
+        let hydration = Task { await controller.hydrate() }
+        for _ in 0..<500 where !(await h.adapter.isHoldingRead()) {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let holding = await h.adapter.isHoldingRead()
+        XCTAssertTrue(holding, "substrate: the hydration never started ending the session")
+
+        let signIn = Task { () -> Error? in
+            do {
+                try await controller.completeSignIn(
+                    accessToken: f.happy,
+                    refreshToken: "rt_new",
+                    expiresIn: 900,
+                    oauthClientId: f.audience
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+        // A sign-in that did not wait would be published by now.
+        for _ in 0..<100 {
+            if case .authenticated = await controller.currentState() { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        await h.adapter.releaseRead()
+        await hydration.value
+        let error = await signIn.value
+
+        XCTAssertNil(error, "the sign-in was refused: \(String(describing: error))")
+        let state = await controller.currentState()
+        guard case .authenticated = state else { return XCTFail("expected authenticated, got \(state)") }
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertEqual(stored, "rt_new")
+        let client = await h.adapter.storageRead(key: h.clientKey)
+        XCTAssertEqual(client, h.clientId)
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertTrue(revoked.contains { $0.contains("token=rt_rotated") }, "the previous session was not ended: \(revoked)")
+        XCTAssertFalse(revoked.contains { $0.contains("token=rt_new") }, "the new session was revoked: \(revoked)")
     }
 }
