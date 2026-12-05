@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Your tenant's publishable key, from the dashboard. It is not a secret:
+	     it names a tenant and carries no authority of its own. -->
+	<key>publishableKey</key>
+	<string></string>
+	<!-- Point this at http://localhost:3001 to develop against a local API. -->
+	<key>apiBaseURL</key>
+	<string>https://api.rakomi.com</string>
+	<!-- The OAuth client used for browser sign-in. It must be a PUBLIC client
+	     with this app's redirect URI registered on it, byte for byte. Leave it
+	     empty to sign in with a password only: the sign-in form then shows no
+	     provider buttons instead of offering a flow that cannot complete. -->
+	<key>clientId</key>
+	<string></string>
+	<!-- Your environment's issuer: the exact iss its tokens carry, e.g.
+	     https://api.rakomi.com/t/tn_… for the default environment or
+	     https://api.rakomi.com/t/tn_…/test for Test. Tokens are verified only
+	     against the keys this issuer's discovery document names. -->
+	<key>issuer</key>
+	<string></string>
+</dict>
+</plist>
