@@ -1,12 +1,17 @@
 name: CI
 
 # Pull requests (including release pull requests) and pushes to main: build and test the package on
-# macOS and check that the release scripts load.
+# macOS, build the iOS quickstart in Examples/quickstart-ios against it, and check that the release scripts load.
+# Every Monday the same jobs run again, so a break that comes from outside this repository (a new Xcode image, a
+# toolchain release) shows up within the week.
 
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -38,6 +43,29 @@ jobs:
 
       - name: Test
         run: swift test
+
+  # The quickstart app depends on the package in this repository by path, so a change to the package that breaks the
+  # app fails here. Unsigned build for the simulator SDK: no certificate, no secret.
+  quickstart:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate the Xcode project
+        working-directory: Examples/quickstart-ios
+        run: xcodegen generate
+
+      - name: Build the app (iOS Simulator SDK, unsigned)
+        working-directory: Examples/quickstart-ios
+        run: >-
+          xcodebuild -project RakomiQuickstart.xcodeproj -scheme RakomiQuickstart
+          -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 
   release-scripts:
     runs-on: ubuntu-latest

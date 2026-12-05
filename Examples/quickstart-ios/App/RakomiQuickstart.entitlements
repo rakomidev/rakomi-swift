@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The SDK keeps the refresh token in the Keychain. Without a keychain
+	     access group the system refuses every write with errSecMissingEntitlement
+	     (-34018) and the session lives only as long as the process. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.rakomi.quickstart</string>
+	</array>
+</dict>
+</plist>

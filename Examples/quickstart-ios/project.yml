@@ -1,0 +1,48 @@
+name: RakomiQuickstart
+options:
+  bundleIdPrefix: com.rakomi
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  RakomiSDK:
+    # In-repo pin: the app builds against the SDK sources sitting beside it, so a
+    # breaking SDK change fails this app's build in the same change that made it.
+    # A standalone copy of this quickstart points the same entry at the released
+    # package instead:
+    #   url: https://github.com/rakomidev/rakomi-swift
+    #   from: 0.2.0
+    path: ../..
+targets:
+  RakomiQuickstart:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - Resources
+          - RakomiQuickstart.entitlements
+      - path: App/Resources
+        buildPhase: resources
+    dependencies:
+      - package: RakomiSDK
+        product: RakomiSDK
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.rakomi.quickstart
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: App/RakomiQuickstart.entitlements
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: "YES"
+        CODE_SIGNING_ALLOWED: "YES"
+        SWIFT_VERSION: "5.10"
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  RakomiQuickstart:
+    build:
+      targets:
+        RakomiQuickstart: all
+    run:
+      config: Debug
