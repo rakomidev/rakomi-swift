@@ -110,7 +110,11 @@ let configuration = try RakomiAuthConfiguration(
 - `additionalAuthorizationParameters` / `signInWithBrowser(additionalParameters:)`
   add parameters such as `prompt` or `login_hint`; the SDK's own parameters
   cannot be set or overridden.
-- `signOut()` also ends the hosted login session (RP-initiated logout); register
+- `signOut()` returns a `SignOutResult`: whether the server confirmed the end
+  (revocation retried on a transport failure, 429 or 5xx) and, with
+  `prefersEphemeralWebBrowserSession: false`, whether the browser login ended.
+- With `prefersEphemeralWebBrowserSession: false`, `signOut()` also ends the
+  hosted login session (RP-initiated logout); register
   `postLogoutRedirectURI` (or `redirectURI`) on the client as a post-logout
   redirect URI. Without it the logout page does not return to the app, and the
   sheet closes after `endSessionTimeout` (30 s by default).
@@ -265,11 +269,11 @@ let start = try await RakomiAuth.shared.startDeviceAuthorization()
 ## Distribution
 
 ```
-.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.5.0")
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.6.0")
 ```
 
 Add `RakomiSDK` to your target's dependencies. Releases on this repository are tagged with bare
-SemVer (`X.Y.Z`, no prefix) — e.g. `0.5.0` — matching the `from:` version above.
+SemVer (`X.Y.Z`, no prefix) — e.g. `0.6.0` — matching the `from:` version above.
 
 ## Development
 

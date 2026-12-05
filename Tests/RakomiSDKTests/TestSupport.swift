@@ -78,7 +78,11 @@ public actor TestAdapter: RakomiNativeAdapter {
     public private(set) var lastCallbackURL: URL?
     public private(set) var lastPrefersEphemeral: Bool?
 
-    public func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
+    public func launchSystemBrowser(
+        url: URL,
+        callbackURL: URL,
+        prefersEphemeral: Bool
+    ) async -> BrowserAuthSessionResult {
         browserLaunchCount += 1
         lastBrowserURL = url
         lastCallbackURL = callbackURL

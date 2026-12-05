@@ -17,7 +17,9 @@
 //   429 or 408, or a transport failure.
 // - Anything else (for example a 403 with no session-ending code, which a proxy
 //   in front of the API can produce) is not definitive: the session is kept and
-//   the request is not retried automatically.
+//   the request is not retried automatically. A 401 rejecting the publishable
+//   key (`invalid_api_key`, …) is one of these: the app is misconfigured, the
+//   session is untouched, and the error is `invalidConfig`.
 
 import Foundation
 
@@ -50,9 +52,32 @@ enum RefreshFailure {
         status >= 500 || status == 429 || status == 408
     }
 
+    /// `true` for an error code that rejects the publishable key a first-party
+    /// refresh carries (`missing_api_key`, `invalid_api_key`,
+    /// `api_key_disabled`, `api_key_expired`, …), not the refresh token.
+    static func isApiKeyRejection(_ oauthError: String?) -> Bool {
+        oauthError?.contains("api_key") ?? false
+    }
+
+    /// The error of a rejection that keeps the session: `invalidConfig` for a
+    /// rejected publishable key (its message is the server's code, e.g.
+    /// `api_key_over_plan_limit`), else `refreshFailed` with reason `unknown`.
+    static func keptSessionRejection(status: Int, oauthError: String?) -> SdkError {
+        if let oauthError, isApiKeyRejection(oauthError) {
+            return SdkError(code: .invalidConfig, reason: .unknown, errorMessage: oauthError, httpStatus: status)
+        }
+        return SdkError(
+            code: .refreshFailed,
+            reason: .unknown,
+            errorMessage: "refresh_rejected_\(status)",
+            httpStatus: status
+        )
+    }
+
     /// `true` when a refresh rejection means the session is over.
     static func isDefinitiveRejection(status: Int, oauthError: String?) -> Bool {
         guard (400..<500).contains(status), !isTransientStatus(status) else { return false }
+        if isApiKeyRejection(oauthError) { return false }
         if let oauthError, definitiveErrors.contains(oauthError) { return true }
         return status == 401
     }

@@ -77,7 +77,9 @@ private actor RefreshWriteFailsAdapter: RakomiNativeAdapter {
     func userDefaultsRead(key: String) async -> String? { await inner.userDefaultsRead(key: key) }
     func userDefaultsWrite(key: String, value: String) async { await inner.userDefaultsWrite(key: key, value: value) }
     func userDefaultsDelete(key: String) async { await inner.userDefaultsDelete(key: key) }
-    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult { .cancelled }
+    func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
+        .cancelled
+    }
     func biometricAvailable() async -> Bool { true }
     func requestBiometric(reason: String) async -> BiometricResult { .success }
     func supportsNativePasskey() async -> Bool { false }
@@ -210,6 +212,10 @@ final class IdTokenClaimChecksTests: XCTestCase {
 
     func testAnIdTokenWithoutExpiryIsRefused() async throws {
         try await assertRefused(idToken: try token(["exp": nil]), message: "id_token_exp_missing")
+    }
+
+    func testAnAzpOfAnotherClientIsRefusedForASingleAudience() async throws {
+        try await assertRefused(idToken: try token(["azp": "other_client"]), message: "id_token_azp_mismatch")
     }
 
     func testSeveralAudiencesNeedAnAzpNamingTheClient() async throws {

@@ -97,10 +97,14 @@ public actor RakomiAuth {
         try await controller.resendVerification(email: email)
     }
 
-    /// Sign out: revoke on the server, clear locally and, for a browser
-    /// sign-in session with `endBrowserSession`, end the hosted login session
-    /// (RP-initiated logout). See `RakomiAuthController.signOut(endBrowserSession:)`.
-    public func signOut(endBrowserSession: Bool = true) async {
+    /// Sign out: clear locally, end the session on the server and, for a
+    /// browser sign-in session with `endBrowserSession` and a persistent
+    /// browser session, end the hosted login session (RP-initiated logout).
+    /// The local session always ends; the result says whether the server and
+    /// the browser ends were confirmed. See
+    /// `RakomiAuthController.signOut(endBrowserSession:)`.
+    @discardableResult
+    public func signOut(endBrowserSession: Bool = true) async -> SignOutResult {
         await controller.signOut(endBrowserSession: endBrowserSession)
     }
 

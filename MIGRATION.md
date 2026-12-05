@@ -2,6 +2,23 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.5 → 0.6
+
+Update the package requirement to `from: "0.6.0"`.
+
+### A claimed `https` redirect URI is a domain name on the default port
+
+`redirectURI` and `postLogoutRedirectURI` of scheme `https` with a port (`:8443`, `:443`), on an IP
+address, on a single label (`https://intranet/…`) or on `localhost` now throw
+`redirect_uri_scheme_forbidden`. Use the domain your `apple-app-site-association` file is served
+from, without a port.
+
+### `signOut()` returns a `SignOutResult`
+
+It is `@discardableResult`, so `await auth.signOut()` compiles unchanged. Read
+`serverSession` to tell the user when the server end could not be confirmed (offline, server
+errors after the retries), and `browserSession` when the browser login was not ended.
+
 ## 0.4 → 0.5
 
 Update the package requirement to `from: "0.5.0"`.
@@ -20,6 +37,13 @@ your app (`<Team ID>.<bundle id>`), plus the matching Associated Domains entitle
 "wants to use … to sign in" prompt, and `signOut()` opens no end-session sheet (it revokes the
 refresh token, which ends the server session). To keep single sign-on with Safari, pass
 `prefersEphemeralWebBrowserSession: false`.
+
+Users who signed in with 0.4 or earlier still have the hosted login's cookie in Safari: the earlier
+sheet shared it, and an ephemeral sign-out opens no sheet, so it is not cleared. It does not sign
+anyone into the app (the ephemeral sheet never reads it), but the user stays signed in to the hosted
+pages in Safari until that login expires. To clear it, ship one release that signs out with
+`prefersEphemeralWebBrowserSession: false` before switching, or tell the user to sign out on the
+hosted pages in Safari.
 
 ### Custom native adapters
 

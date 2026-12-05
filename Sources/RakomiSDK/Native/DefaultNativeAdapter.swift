@@ -76,7 +76,11 @@ public actor DefaultRakomiNativeAdapter: RakomiNativeAdapter {
 
     // MARK: - System browser
 
-    public func launchSystemBrowser(url: URL, callbackURL: URL, prefersEphemeral: Bool) async -> BrowserAuthSessionResult {
+    public func launchSystemBrowser(
+        url: URL,
+        callbackURL: URL,
+        prefersEphemeral: Bool
+    ) async -> BrowserAuthSessionResult {
         return await browser.launch(url: url, callbackURL: callbackURL, prefersEphemeral: prefersEphemeral)
     }
 

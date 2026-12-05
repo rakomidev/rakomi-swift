@@ -35,6 +35,9 @@ public actor RakomiAuthController {
     /// The sign-up flow's registering-browser bindings; memory only.
     private var signupBindings = SignupBindings()
     private var inFlightRefresh: Task<Session, Error>?
+    /// The session epoch `inFlightRefresh` is for: a refresh of an ended session (one a sign-out
+    /// stopped waiting for) is never shared with a later session.
+    private var inFlightRefreshEpoch: UInt64?
     private var clockSkewMs: Int = 0
     private var hydrated: Bool = false
     private var hydrationTask: Task<Void, Never>?
@@ -62,6 +65,8 @@ public actor RakomiAuthController {
         HTTPClientDpopRefreshTransport(httpClient: httpClient)
     /// Delays between Bearer refresh attempts after a transient failure.
     private var refreshBackoff: [TimeInterval] = refreshBackoffSeconds
+    /// Delays between attempts at ending the server session at sign-out.
+    private var signOutBackoff: [TimeInterval] = signOutBackoffSeconds
     /// While set and in the future, a refresh does not reach the network: the
     /// server asked for a pause with `Retry-After`, and the held transient error
     /// is returned instead.
@@ -70,11 +75,47 @@ public actor RakomiAuthController {
     /// Set when a hydration pass stopped at a transient refresh failure (the
     /// stored credential is kept), so the next `hydrate()` runs again.
     private var hydrationBlockedByTransientRefresh: Bool = false
+    /// Set when a hydration stopped at a refused publishable key (the stored
+    /// credential is kept), so the next `hydrate()` runs again.
+    private var hydrationBlockedByConfig: Bool = false
     /// Advanced whenever the stored session ends or is replaced (sign-out, a
     /// local clear, a new sign-in). A refresh captures it when it starts; one
     /// that finds it moved on when the server answers does not write its
     /// rotated token, does not emit `authenticated` and revokes what it got.
     private var sessionEpoch: UInt64 = 0
+    /// Advanced by an explicit end only (`signOut()`), never by a refresh that
+    /// ended the previous session. A sign-in that sees it move while it verifies
+    /// is refused; one that sees only the epoch move (the previous session's
+    /// refresh failed meanwhile) goes on.
+    private var explicitEnds: UInt64 = 0
+    /// Local ends of the stored session in progress (a sign-out or a hydration
+    /// reading the session it ends, a clear deleting it), and the sign-ins
+    /// waiting for them: a sign-in writes its session only once none runs, so
+    /// the end of the previous session reads, deletes and revokes nothing of
+    /// the new one.
+    private var localEndsInProgress = 0
+    private var localEndWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Sign-outs running: no refresh starts meanwhile (it could still read the
+    /// token the sign-out is about to end).
+    private var signOutsInProgress = 0
+    /// How ending the tokens of a refresh that outlived its session went, by
+    /// the epoch the refresh was for: a sign-out that ended that epoch reports
+    /// it, since the server may have rotated to those tokens.
+    private var lateRefreshEnd: (epoch: UInt64, end: SignOutResult.ServerSession)?
+    /// The epoch of the refresh in flight once it has sent its token (reset when a refresh starts).
+    /// A sign-out waits only for a refresh that did (one stopped at the biometric prompt or in a
+    /// Retry-After pause has sent nothing).
+    private var refreshSentForEpoch: UInt64?
+    /// How long a sign-out waits for the answer of a refresh that sent its token; past it the
+    /// end is `.notConfirmed` (`refresh_outcome_unknown`), so a hung connection never holds it.
+    var signOutRefreshWait: TimeInterval = 10
+
+    /// The session epoch, for tests that must wait for a sign-out to start.
+    var sessionEpochForTesting: UInt64 { sessionEpoch }
+
+    func setSignOutRefreshWait(_ seconds: TimeInterval) {
+        signOutRefreshWait = seconds
+    }
     /// Counts refresh answers that carried tokens. Hydration compares it to
     /// tell "the server answered but the tokens are unusable" (the rotated
     /// token is stored and must go) from a refresh that never succeeded.
@@ -185,11 +226,12 @@ public actor RakomiAuthController {
         let task = Task { await self.performHydration() }
         hydrationTask = task
         await task.value
-        if hydrationBlockedByBiometric || hydrationBlockedByTransientRefresh {
+        if hydrationBlockedByBiometric || hydrationBlockedByTransientRefresh || hydrationBlockedByConfig {
             // A denied prompt or a transient refresh failure is not a settled
             // answer: let a later call retry.
             hydrationBlockedByBiometric = false
             hydrationBlockedByTransientRefresh = false
+            hydrationBlockedByConfig = false
             hydrated = false
             hydrationTask = nil
         }
@@ -296,17 +338,27 @@ public actor RakomiAuthController {
             // access token for a first-party session) so no later launch
             // restores it.
             let tokensReceivedBefore = refreshTokensReceived
+            // The stored session this hydration is for; a sign-in or sign-out that replaces it
+            // meanwhile is never ended or reported over by this hydration.
+            let hydrationEpoch = sessionEpoch
             do {
                 let session = try await refresh(force: false, biometricAlreadyChecked: true)
                 let user = try await fetchUserFromToken(session.accessToken)
+                // A sign-in or sign-out replaced the session while the user was fetched.
+                guard sessionEpoch == hydrationEpoch else { return }
                 emit(.authenticated(user, session))
                 eventBroadcaster.yield(.signedIn(user))
+            } catch  where sessionEpoch != hydrationEpoch {
+                // The refresh ended the session itself (cleared, signedOut emitted), or a sign-in or
+                // sign-out replaced it while the user was fetched: nothing more to end or report.
             } catch let err as SdkError where RefreshFailure.keepsSession(err) {
                 hydrationBlockedByTransientRefresh = true
                 emit(.error(err))
             } catch let err as SdkError where err.code == .invalidConfig {
                 // A configuration the stored session cannot be refreshed under:
-                // reported as such, not as an ordinary sign-out.
+                // reported as such, not as an ordinary sign-out. The stored
+                // session is kept and the next `getToken()` hydrates again.
+                hydrationBlockedByConfig = true
                 emit(.error(err))
             } catch {
                 let endedMeanwhile = (error as? SdkError)?.errorMessage == "session_ended_during_refresh"
@@ -314,13 +366,19 @@ public actor RakomiAuthController {
                     let unusable = lastRefreshedAccessToken
                     lastRefreshedAccessToken = nil
                     await endSession(reason: .sessionExpired, endBrowserSession: false, accessToken: unusable)
-                } else {
+                } else if !isSignedOut {
+                    // The refresh may have cleared the session already (no stored token): one signedOut.
                     emit(.signedOut)
                 }
             }
         } else {
             emit(.signedOut)
         }
+    }
+
+    private var isSignedOut: Bool {
+        if case .signedOut = current { return true }
+        return false
     }
 
     // MARK: - DPoP enablement
@@ -355,6 +413,11 @@ public actor RakomiAuthController {
     /// Replace the Bearer refresh backoff (tests only).
     func setRefreshBackoff(_ delays: [TimeInterval]) {
         refreshBackoff = delays
+    }
+
+    /// Replace the sign-out retry delays (tests only).
+    func setSignOutBackoff(_ delays: [TimeInterval]) {
+        signOutBackoff = delays
     }
 
     /// Read-only access to the current DPoP session (for tests / bound-state probes).
@@ -539,7 +602,8 @@ public actor RakomiAuthController {
     /// `idToken` is the OpenID Connect ID token of a client session. It is
     /// verified (signature, `iss` = the configured issuer, `aud` containing
     /// `oauthClientId`, `exp` present and in the future, `azp` = `oauthClientId`
-    /// when `aud` names more than one party, `sub` = the access token's `sub`)
+    /// when `aud` names more than one party or `azp` is present, `sub` = the
+    /// access token's `sub`)
     /// and kept only as the `id_token_hint` of RP-initiated logout; it is
     /// ignored without `oauthClientId`. When either token fails verification
     /// the refresh token is revoked (best effort) and nothing is stored.
@@ -550,6 +614,11 @@ public actor RakomiAuthController {
         oauthClientId: String?,
         idToken: String? = nil
     ) async throws {
+        // The session this sign-in may replace. It is replaced (the epoch raised) only once the
+        // tokens verified: a sign-in that fails leaves the live session, and a refresh of it in
+        // flight, alone. A sign-out while this one verifies or writes ends it (checked after the
+        // awaits below); the previous session ending on its own refresh meanwhile does not.
+        let startExplicitEnds = explicitEnds
         let now = adapter.now()
         let session = Session(
             accessToken: accessToken,
@@ -575,7 +644,44 @@ public actor RakomiAuthController {
             }
             throw error
         }
+        // The previous session may be ending locally (its refresh was refused, a hydration ends
+        // it): that end finishes before anything of this session is written.
+        while localEndsInProgress > 0 {
+            await withCheckedContinuation { localEndWaiters.append($0) }
+        }
+        guard startExplicitEnds == explicitEnds else {
+            await endSignInEndedMeanwhile(
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                oauthClientId: oauthClientId
+            )
+            throw Self.sessionEndedDuringSignIn()
+        }
+        // Verified: the new session replaces the stored one before the first write, so a refresh of
+        // the old one still in flight stores nothing over it (and ends the tokens it got).
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        // A Retry-After hold of the previous session's refresh does not apply to this session.
+        refreshNotBefore = nil
+        refreshHeldError = nil
         await persistCredential(refreshToken: refreshToken, oauthClientId: oauthClientId, idToken: keptIdToken)
+        guard epoch == sessionEpoch else {
+            // A sign-out ran during the writes: it read these tokens or the old ones; these go either way.
+            let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
+            if let refreshToken, let stored = await adapter.storageRead(key: refreshKey),
+                constantTimeEquals(stored, refreshToken)
+            {
+                await adapter.storageDelete(key: refreshKey)
+                await adapter.storageDelete(key: StorageKeys.oauthClientId(tenantId: configuration.tenantId))
+                await adapter.storageDelete(key: StorageKeys.idToken(tenantId: configuration.tenantId))
+            }
+            await endSignInEndedMeanwhile(
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                oauthClientId: oauthClientId
+            )
+            throw Self.sessionEndedDuringSignIn()
+        }
         emit(.authenticated(user, session))
         eventBroadcaster.yield(.signedIn(user))
         eventBroadcaster.yield(.tokenRefreshed)
@@ -590,9 +696,6 @@ public actor RakomiAuthController {
     /// is written LAST and only after the others succeeded, so a failed write
     /// never leaves an ID token beside another session's credential.
     private func persistCredential(refreshToken: String?, oauthClientId: String?, idToken: String?) async {
-        // A new session replaces the stored one: a refresh of the old one still
-        // in flight must not write over it.
-        sessionEpoch &+= 1
         let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
         let clientKey = StorageKeys.oauthClientId(tenantId: configuration.tenantId)
         let idTokenKey = StorageKeys.idToken(tenantId: configuration.tenantId)
@@ -619,6 +722,19 @@ public actor RakomiAuthController {
             // Only a logout hint: a failed write costs the browser logout, not the session.
             _ = await adapter.storageWrite(key: idTokenKey, value: idToken)
         }
+    }
+
+    /// End the tokens of a sign-in whose session ended (a sign-out) before it was published.
+    private func endSignInEndedMeanwhile(accessToken: String, refreshToken: String?, oauthClientId: String?) async {
+        if let oauthClientId {
+            if let refreshToken { _ = await revokeRefreshToken(refreshToken, clientId: oauthClientId) }
+        } else {
+            _ = await logoutFirstParty(accessToken: accessToken)
+        }
+    }
+
+    private static func sessionEndedDuringSignIn() -> SdkError {
+        SdkError(code: .signInFailed, reason: .sessionRevoked, errorMessage: "session_ended_during_sign_in")
     }
 
     /// Complete sign-in from a token envelope, requiring the fields the
@@ -655,16 +771,29 @@ public actor RakomiAuthController {
     /// `biometricAlreadyChecked` is true only when the caller has just passed
     /// the biometric lock itself (hydration), so one cold start prompts once.
     private func refresh(force: Bool, biometricAlreadyChecked: Bool) async throws -> Session {
-        if let inflight = inFlightRefresh {
+        if let inflight = inFlightRefresh, inFlightRefreshEpoch == sessionEpoch {
             return try await inflight.value
+        }
+        if signOutsInProgress > 0 {
+            throw Self.sessionEndedDuringRefresh()
         }
         let task = Task { try await self.performRefresh(biometricAlreadyChecked: biometricAlreadyChecked) }
         inFlightRefresh = task
-        defer { inFlightRefresh = nil }
+        inFlightRefreshEpoch = sessionEpoch
+        defer {
+            // A later refresh (of a newer session) keeps its own slot.
+            if inFlightRefresh == task {
+                inFlightRefresh = nil
+                inFlightRefreshEpoch = nil
+            }
+        }
         return try await task.value
     }
 
     private func performRefresh(biometricAlreadyChecked: Bool) async throws -> Session {
+        // A new refresh has sent nothing yet: a sign-out does not wait for it until it does
+        // (refreshes are single-flight, so this is the one a sign-out would wait for).
+        refreshSentForEpoch = nil
         // Retry-After: inside the server's requested pause, nothing reaches the
         // network — not even a biometric prompt.
         if let notBefore = refreshNotBefore, let held = refreshHeldError {
@@ -672,13 +801,29 @@ public actor RakomiAuthController {
             refreshNotBefore = nil
             refreshHeldError = nil
         }
+        // The session this refresh is for; see `sessionEpoch`.
+        let epoch = sessionEpoch
         do {
-            let session = try await performRefreshAttempt(biometricAlreadyChecked: biometricAlreadyChecked)
+            let session = try await performRefreshAttempt(
+                biometricAlreadyChecked: biometricAlreadyChecked,
+                epoch: epoch
+            )
             refreshNotBefore = nil
             refreshHeldError = nil
             return session
         } catch let err as SdkError {
-            if RefreshFailure.keepsSession(err), let retryAfter = err.retryAfter, retryAfter > 0 {
+            // A refresh that sent its token and then failed in a way that does not prove what the
+            // server did (transport, 5xx, retries spent) after its session ended: the session the
+            // server may have rotated to can be neither ended nor shown ended.
+            if epoch != sessionEpoch, refreshSentForEpoch == epoch, lateRefreshEnd?.epoch != epoch,
+                !Self.isDefinitiveRefreshRejection(err)
+            {
+                lateRefreshEnd = (epoch: epoch, end: .notConfirmed(Self.refreshOutcomeUnknown()))
+            }
+            // A Retry-After holds back the session it was answered for only: an answer about an
+            // ended session never holds the refreshes of the next one.
+            if epoch == sessionEpoch, RefreshFailure.keepsSession(err), let retryAfter = err.retryAfter, retryAfter > 0
+            {
                 refreshNotBefore = adapter.now().addingTimeInterval(min(retryAfter, RefreshFailure.maxRetryAfter))
                 refreshHeldError = err
             }
@@ -686,16 +831,15 @@ public actor RakomiAuthController {
         }
     }
 
-    private func performRefreshAttempt(biometricAlreadyChecked: Bool) async throws -> Session {
-        // The session this refresh is for; see `sessionEpoch`.
-        let epoch = sessionEpoch
+    private func performRefreshAttempt(biometricAlreadyChecked: Bool, epoch: UInt64) async throws -> Session {
         // Biometric lock: prompt BEFORE the stored credential is read.
         if !biometricAlreadyChecked {
             try await requireBiometricUnlockIfConfigured()
         }
         let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
         guard let token = await adapter.storageRead(key: refreshKey) else {
-            await clearSession(reason: .refreshExpired)
+            // Only the session this refresh is for: a sign-in during the read keeps its session.
+            await clearSessionIfCurrent(epoch: epoch, reason: .refreshExpired)
             throw SdkError(
                 code: .refreshFailed,
                 reason: .refreshExpired,
@@ -714,6 +858,7 @@ public actor RakomiAuthController {
         //    rotations. A capable SDK facing a Bearer session falls through to the
         //    plain Bearer path below (no proof). ──
         if let dpopSession, await dpopSession.isBound {
+            try markRefreshSent(epoch: epoch)
             return try await performDpopRefresh(
                 token: token,
                 refreshKey: refreshKey,
@@ -728,6 +873,8 @@ public actor RakomiAuthController {
         // backoff — unless the server sent `Retry-After`, which ends this round
         // at once and holds further attempts back until it elapses.
         for attempt in 0...refreshBackoff.count {
+            // Never a (re)try after the session ended: the token may be the one a sign-out ends.
+            try markRefreshSent(epoch: epoch)
             let http: DpopRefreshHTTPResult
             do {
                 http = try await dpopTransport.sendRefresh(refreshToken: token, endpoint: endpoint, dpopProof: nil)
@@ -776,10 +923,8 @@ public actor RakomiAuthController {
                     epoch: epoch
                 )
             }
-            if RefreshFailure.isDefinitiveRejection(
-                status: http.statusCode,
-                oauthError: RefreshFailure.oauthError(from: http.body)
-            ) {
+            let oauthError = RefreshFailure.oauthError(from: http.body)
+            if RefreshFailure.isDefinitiveRejection(status: http.statusCode, oauthError: oauthError) {
                 await clearSessionIfCurrent(epoch: epoch, reason: .refreshRevoked)
                 throw SdkError(
                     code: .refreshFailed,
@@ -804,12 +949,7 @@ public actor RakomiAuthController {
             // Any other rejection (for example a 403 with no session-ending code,
             // which a proxy in front of the API can produce) does not prove the
             // session is over: it is kept, and not retried automatically.
-            throw SdkError(
-                code: .refreshFailed,
-                reason: .unknown,
-                errorMessage: "refresh_rejected_\(http.statusCode)",
-                httpStatus: http.statusCode
-            )
+            throw RefreshFailure.keptSessionRejection(status: http.statusCode, oauthError: oauthError)
         }
         throw SdkError(code: .refreshFailed, reason: .refreshNetwork, errorMessage: "refresh_exhausted")
     }
@@ -875,7 +1015,12 @@ public actor RakomiAuthController {
         epoch: UInt64
     ) async throws -> Session {
         guard epoch == sessionEpoch else {
-            await discardRefreshedTokens(session, rotatedRefreshToken: rotatedRefreshToken, endpoint: endpoint)
+            await discardRefreshedTokens(
+                session,
+                rotatedRefreshToken: rotatedRefreshToken,
+                endpoint: endpoint,
+                epoch: epoch
+            )
             throw Self.sessionEndedDuringRefresh()
         }
         refreshTokensReceived &+= 1
@@ -888,10 +1033,17 @@ public actor RakomiAuthController {
         // between. It read either the old token or this one; this one goes
         // either way.
         guard epoch == sessionEpoch else {
-            if let rotatedRefreshToken, await adapter.storageRead(key: refreshKey) == rotatedRefreshToken {
+            if let rotatedRefreshToken, let stored = await adapter.storageRead(key: refreshKey),
+                constantTimeEquals(stored, rotatedRefreshToken)
+            {
                 await adapter.storageDelete(key: refreshKey)
             }
-            await discardRefreshedTokens(session, rotatedRefreshToken: rotatedRefreshToken, endpoint: endpoint)
+            await discardRefreshedTokens(
+                session,
+                rotatedRefreshToken: rotatedRefreshToken,
+                endpoint: endpoint,
+                epoch: epoch
+            )
             throw Self.sessionEndedDuringRefresh()
         }
         lastRefreshedAccessToken = nil
@@ -900,27 +1052,66 @@ public actor RakomiAuthController {
         return session
     }
 
+    /// Whether `task` finishes within `seconds`. Neither waiter holds the other: a task group would
+    /// wait for the refresh to finish even after the deadline, since awaiting a task's value is not
+    /// cancellable.
+    private static func answered(_ task: Task<Session, Error>, within seconds: TimeInterval) async -> Bool {
+        let race = FirstOf()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            Task {
+                _ = try? await task.value
+                if await race.claim() { continuation.resume(returning: true) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                if await race.claim() { continuation.resume(returning: false) }
+            }
+        }
+    }
+
+    /// Called right before the stored token is sent: refuses once the session has ended.
+    private func markRefreshSent(epoch: UInt64) throws {
+        guard epoch == sessionEpoch else { throw Self.sessionEndedDuringRefresh() }
+        refreshSentForEpoch = epoch
+    }
+
+    /// The server refused the token: nothing was rotated, so the sign-out's own end stands.
+    private static func isDefinitiveRefreshRejection(_ err: SdkError) -> Bool {
+        err.errorMessage == "refresh_rejected" || err.reason == .invalidRefreshToken || err.reason == .invalidDpopProof
+    }
+
+    private static func refreshOutcomeUnknown() -> SdkError {
+        SdkError(code: .refreshFailed, reason: .unknown, errorMessage: "refresh_outcome_unknown")
+    }
+
     private static func sessionEndedDuringRefresh() -> SdkError {
         SdkError(code: .refreshFailed, reason: .sessionRevoked, errorMessage: "session_ended_during_refresh")
     }
 
-    /// End, best effort, the tokens of a refresh that outlived its session: the
-    /// server issued them, so left alone they would stay valid until they
-    /// expire. A client session revokes the rotated refresh token (RFC 7009);
-    /// a first-party session logs out with the new access token.
+    /// End the tokens of a refresh that outlived its session: the server
+    /// issued them, so left alone they would stay valid until they expire. A
+    /// client session revokes the rotated refresh token (RFC 7009); a
+    /// first-party session logs out with the new access token. The outcome is
+    /// kept for the sign-out that ended the session (`lateRefreshEnd`).
     private func discardRefreshedTokens(
         _ session: Session,
         rotatedRefreshToken: String?,
-        endpoint: RefreshEndpoint
+        endpoint: RefreshEndpoint,
+        epoch: UInt64
     ) async {
+        let end: SignOutResult.ServerSession
         switch endpoint {
         case .tokenEndpoint(_, let clientId):
             if let rotatedRefreshToken {
-                await revokeRefreshToken(rotatedRefreshToken, clientId: clientId)
+                end = await revokeRefreshToken(rotatedRefreshToken, clientId: clientId)
+            } else {
+                // Not rotated: the token the sign-out revokes is still the live one.
+                end = .ended
             }
         case .firstParty:
-            await logoutFirstParty(accessToken: session.accessToken)
+            end = await logoutFirstParty(accessToken: session.accessToken)
         }
+        lateRefreshEnd = (epoch: epoch, end: end)
     }
 
     /// Clear the local session after a refresh failure, unless the session the
@@ -994,14 +1185,20 @@ public actor RakomiAuthController {
             // awaited, not re-entered: asking again from here is how this used
             // to loop forever.
             return try await tokenAfterHydration()
-        case .error(let err) where err.code == .biometricError || RefreshFailure.keepsSession(err):
-            // A hydration stopped at the biometric lock or at a transient refresh
-            // failure: asking for a token runs hydration again (prompting, or
+        case .error(let err) where Self.hydrationRetries(err):
+            // A hydration stopped at the biometric lock, at a transient refresh
+            // failure or at a refused publishable key (the stored session is
+            // kept): asking for a token runs hydration again (prompting, or
             // retrying the refresh once any Retry-After has elapsed).
             return try await tokenAfterHydration()
         case .signedOut, .error:
             throw SdkError(code: .signInFailed, reason: .sessionExpired, errorMessage: "no_session")
         }
+    }
+
+    /// A hydration that stopped here kept the stored session and runs again on the next `getToken()`.
+    private static func hydrationRetries(_ err: SdkError) -> Bool {
+        err.code == .biometricError || err.code == .invalidConfig || RefreshFailure.keepsSession(err)
     }
 
     private func tokenAfterHydration() async throws -> String {
@@ -1012,7 +1209,7 @@ public actor RakomiAuthController {
                 return try await refresh(force: true).accessToken
             }
             return session.accessToken
-        case .error(let err) where err.code == .biometricError || RefreshFailure.keepsSession(err):
+        case .error(let err) where Self.hydrationRetries(err):
             throw err
         default:
             throw SdkError(code: .signInFailed, reason: .sessionExpired, errorMessage: "no_session")
@@ -1039,30 +1236,38 @@ public actor RakomiAuthController {
 
     // MARK: - Sign-out
 
-    /// Clear the session locally, then end it on the server (best effort),
-    /// then end the browser session.
+    /// Clear the session locally, then end it on the server, then end the
+    /// browser session, and report what ended.
     ///
     /// Works in every state, not only `authenticated`: the refresh token, the
     /// client marker and the ID token are read from storage. The local session
     /// (storage and state) is cleared first, so it is gone whatever the network
-    /// does; the server calls use the values read before.
+    /// does; the server calls use the values read before. A refresh in flight
+    /// when the sign-out starts stores and publishes nothing; the tokens the
+    /// server rotated to are ended as well, and that end counts in
+    /// `SignOutResult.serverSession`. No refresh starts while a sign-out runs.
     ///
     /// A session issued to an OAuth client revokes its stored refresh token at
-    /// the published RFC 7009 revocation endpoint with its `client_id`, which
-    /// ends the server session even after the access token has expired. A
-    /// first-party session calls `POST /v1/auth/logout` with its access token
-    /// (`DPoP` with a proof when the session is bound), the credential that
-    /// route reads; signed out from a state without an access token, a
-    /// first-party session is cleared locally only.
+    /// the RFC 7009 `revocation_endpoint` the issuer's discovery document
+    /// publishes, with its `client_id`, which ends the server session even
+    /// after the access token has expired. A first-party session calls
+    /// `POST /v1/auth/logout` with its access token (`DPoP` with a proof when
+    /// the session is bound). A transport failure, a 429 or a 5xx is retried
+    /// twice (a `Retry-After` up to five seconds is honoured); when the server
+    /// end is still not confirmed, `SignOutResult.serverSession` is
+    /// `.notConfirmed` with the error, and the server session lives until it
+    /// expires. A first-party session signed out from a state without an access
+    /// token is not ended on the server either (`.notConfirmed`).
     ///
     /// A refresh still in flight when this runs does not store its rotated
     /// token or report `authenticated`; the tokens it got are ended best effort.
     ///
     /// With `endBrowserSession` (the default) and
     /// `RakomiAuthConfiguration.prefersEphemeralWebBrowserSession` off, a
-    /// client session that holds an ID token then opens the issuer's `end_session_endpoint` (OpenID Connect
+    /// client session then opens the issuer's `end_session_endpoint` (OpenID Connect
     /// RP-Initiated Logout 1.0) in the same system browser session the sign-in
-    /// used, with `id_token_hint`, `client_id`, `post_logout_redirect_uri`
+    /// used, with `client_id`, `id_token_hint` (when the session holds an ID
+    /// token), `post_logout_redirect_uri`
     /// (`RakomiAuthConfiguration.postLogoutRedirectURI`, else `redirectURI`)
     /// and a fresh `state`, so the hosted login no longer remembers the user.
     /// The redirect URI must be registered on the client as a post-logout
@@ -1070,23 +1275,36 @@ public actor RakomiAuthController {
     /// sheet stays open until the user closes it or
     /// `RakomiAuthConfiguration.endSessionTimeout` elapses, when the SDK closes
     /// it and this call returns. With the ephemeral browser session (the
-    /// default) no sheet opens: the browser kept no login cookie, and the
-    /// revocation of the refresh token above ends the server session.
-    public func signOut(endBrowserSession: Bool = true) async {
-        await endSession(reason: nil, endBrowserSession: endBrowserSession)
+    /// default) no sheet opens: the browser kept no login cookie. When the
+    /// browser login could not be ended, `SignOutResult.browserSession` is
+    /// `.notEnded` with the reason.
+    @discardableResult
+    public func signOut(endBrowserSession: Bool = true) async -> SignOutResult {
+        explicitEnds &+= 1
+        return await endSession(reason: nil, endBrowserSession: endBrowserSession)
     }
 
     /// Sign-out, also used when hydration ends a session it cannot use.
     /// `accessToken` ends a first-party session on the server when the state
     /// holds none (hydration: the token the refresh returned).
+    @discardableResult
     private func endSession(
         reason: SdkErrorReason?,
         endBrowserSession: Bool,
         accessToken fallback: String? = nil
-    ) async {
+    ) async -> SignOutResult {
         // First, before any suspension: a refresh in flight must not write its
-        // rotated token back once the values below are read.
+        // rotated token back once the values below are read, and none may
+        // start until the session is ended.
+        let endedEpoch = sessionEpoch
         sessionEpoch &+= 1
+        signOutsInProgress += 1
+        defer { signOutsInProgress -= 1 }
+        // Until the stored session is read and deleted below, a sign-in waits.
+        beginLocalEnd()
+        // A refresh whose token the server may already have rotated: its answer
+        // is awaited below, so the report covers the session rotated to.
+        let lateRefresh = inFlightRefreshEpoch == endedEpoch ? inFlightRefresh : nil
         let tenantId = configuration.tenantId
         let storedRefresh = nonEmpty(await adapter.storageRead(key: StorageKeys.refreshToken(tenantId: tenantId)))
         let clientId = nonEmpty(await adapter.storageRead(key: StorageKeys.oauthClientId(tenantId: tenantId)))
@@ -1098,18 +1316,51 @@ public actor RakomiAuthController {
             heldRefresh = session.refreshToken
         }
         await clearSession(reason: reason)
-        if let clientId {
-            // The stored token is the newest of the chain; the one held in
-            // memory only when nothing is stored.
-            if let refresh = storedRefresh ?? heldRefresh {
-                await revokeRefreshToken(refresh, clientId: clientId)
+        endLocalEnd()
+        // The stored token is the newest of the chain; the one held in memory
+        // only when nothing is stored.
+        let refresh = storedRefresh ?? heldRefresh
+        var server: SignOutResult.ServerSession
+        if let clientId, let refresh {
+            server = await revokeRefreshToken(refresh, clientId: clientId)
+        } else if clientId == nil, let accessToken {
+            server = await logoutFirstParty(accessToken: accessToken)
+        } else if clientId == nil, refresh != nil {
+            server = .notConfirmed(
+                SdkError(code: .invalidConfig, reason: .notConfigured, errorMessage: "sign_out_access_token_missing")
+            )
+        } else {
+            server = .none
+        }
+        if let lateRefresh, refreshSentForEpoch == endedEpoch {
+            let answered = await Self.answered(lateRefresh, within: signOutRefreshWait)
+            if !answered, lateRefreshEnd?.epoch != endedEpoch {
+                lateRefreshEnd = (epoch: endedEpoch, end: .notConfirmed(Self.refreshOutcomeUnknown()))
             }
-        } else if let accessToken {
-            await logoutFirstParty(accessToken: accessToken)
+            if let late = lateRefreshEnd, late.epoch == endedEpoch {
+                lateRefreshEnd = nil
+                if case .notConfirmed = server {
+                    // Already not confirmed: that stays the outcome.
+                } else if late.end != .none {
+                    server = late.end
+                }
+            }
         }
-        if endBrowserSession, !configuration.prefersEphemeralWebBrowserSession, let clientId, let idToken {
-            await endBrowserLogin(clientId: clientId, idToken: idToken)
+        let browser: SignOutResult.BrowserSession
+        if !endBrowserSession {
+            browser = .notRequested
+        } else if configuration.prefersEphemeralWebBrowserSession || clientId == nil {
+            browser = .notNeeded
+        } else if let clientId {
+            // Without an ID token (a refresh that returned none, a session
+            // stored before one was kept) `client_id` alone names the client
+            // whose registered post-logout URI the server returns to (OpenID
+            // Connect RP-Initiated Logout 1.0 §2).
+            browser = await endBrowserLogin(clientId: clientId, idToken: idToken)
+        } else {
+            browser = .notNeeded
         }
+        return SignOutResult(serverSession: server, browserSession: browser)
     }
 
     private func nonEmpty(_ value: String?) -> String? {
@@ -1117,61 +1368,149 @@ public actor RakomiAuthController {
         return value
     }
 
-    /// RP-initiated logout in the system browser. Best effort: a missing
-    /// endpoint or a cancelled sheet leaves nothing to undo, since the local
-    /// session is already gone. `state` is sent as the specification
-    /// recommends and returned by the server on the redirect.
-    private func endBrowserLogin(clientId: String, idToken: String) async {
-        guard let metadata = try? await metadataCache.metadata(),
-            let endpoint = metadata.endSessionEndpoint,
-            let stateBytes = try? secureRandomBytes(count: 32)
-        else { return }
+    /// RP-initiated logout in the system browser. Nothing to undo when it does
+    /// not happen, since the local session is already gone; the outcome is
+    /// reported. `state` is sent as the specification recommends and must come
+    /// back on the redirect for the logout to count as ended.
+    private func endBrowserLogin(clientId: String, idToken: String?) async -> SignOutResult.BrowserSession {
+        guard let metadata = try? await metadataCache.metadata() else {
+            return .notEnded(reason: "discovery_unavailable")
+        }
+        guard let endpoint = metadata.endSessionEndpoint else {
+            return .notEnded(reason: "end_session_endpoint_missing")
+        }
+        guard let stateBytes = try? secureRandomBytes(count: 32) else { return .notEnded(reason: "failed") }
         let returnURI = configuration.postLogoutRedirectURI ?? configuration.redirectURI
         let state = base64URLEncode(stateBytes)
-        let pairs: [(String, String)] = [
-            ("id_token_hint", idToken),
-            ("client_id", clientId),
-            ("post_logout_redirect_uri", returnURI.absoluteString),
-            ("state", state),
-        ]
-        guard let url = QueryEncoding.appending(pairs, to: endpoint) else { return }
-        // The outcome changes nothing: the local session is already gone, and
-        // the returned `state` protects no further step. The wait is bounded:
-        // a logout page that never returns (an unregistered post-logout URI)
-        // is closed after `endSessionTimeout` and sign-out returns.
+        let pairs: [(String, String)] =
+            (idToken.map { [("id_token_hint", $0)] } ?? []) + [
+                ("client_id", clientId),
+                ("post_logout_redirect_uri", returnURI.absoluteString),
+                ("state", state),
+            ]
+        guard let url = QueryEncoding.appending(pairs, to: endpoint) else { return .notEnded(reason: "failed") }
+        // The wait is bounded: a logout page that never returns (an
+        // unregistered post-logout URI) is closed after `endSessionTimeout`
+        // and sign-out returns.
         let adapter = self.adapter
         let timeout = configuration.endSessionTimeout
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let done = ResumeOnce(continuation)
+        let outcome: BrowserAuthSessionResult? = await withCheckedContinuation { continuation in
+            let done = ResumeOnce<BrowserAuthSessionResult?>(continuation)
             let timer = Task {
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if !Task.isCancelled, done.resume(()) {
+                if !Task.isCancelled, done.resume(nil) {
                     await adapter.dismissSystemBrowser()
                 }
             }
             Task {
-                _ = await adapter.launchSystemBrowser(url: url, callbackURL: returnURI, prefersEphemeral: false)
+                let result = await adapter.launchSystemBrowser(
+                    url: url,
+                    callbackURL: returnURI,
+                    prefersEphemeral: false
+                )
                 timer.cancel()
-                done.resume(())
+                done.resume(result)
             }
+        }
+        switch outcome {
+        case nil:
+            return .notEnded(reason: "timed_out")
+        case .cancelled?:
+            return .notEnded(reason: "cancelled")
+        case .failed?:
+            return .notEnded(reason: "failed")
+        case .success(let callbackURL)?:
+            guard RedirectURIMatch.matches(callbackURL, redirectURI: returnURI),
+                let returned = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "state" })?.value,
+                constantTimeEquals(returned, state)
+            else { return .notEnded(reason: "callback_mismatch") }
+            return .ended
         }
     }
 
-    private func logoutFirstParty(accessToken: String) async {
-        var headers: [String: String] = ["Authorization": "Bearer \(accessToken)"]
-        if let dpopSession, await dpopSession.isBound {
-            guard let proof = try? await dpopSession.resolveProof(htm: "POST", target: "/v1/auth/logout") else {
-                return
+    @discardableResult
+    private func logoutFirstParty(accessToken: String) async -> SignOutResult.ServerSession {
+        await endServerSessionWithRetry { [self] in
+            var headers: [String: String] = ["Authorization": "Bearer \(accessToken)"]
+            if let dpopSession, await dpopSession.isBound {
+                // A fresh proof per attempt: a proof's `jti` is single-use.
+                let proof: String
+                do {
+                    proof = try await dpopSession.resolveProof(htm: "POST", target: "/v1/auth/logout")
+                } catch {
+                    throw SdkError(
+                        code: .invalidConfig,
+                        reason: .dpopProverUnavailable,
+                        errorMessage: "sign_out_dpop_proof_unavailable"
+                    )
+                }
+                headers = ["Authorization": "DPoP \(accessToken)", "DPoP": proof]
             }
-            headers = ["Authorization": "DPoP \(accessToken)", "DPoP": proof]
+            return try await httpClient.send(method: "POST", path: "/v1/auth/logout", extraHeaders: headers).1
         }
-        _ = try? await httpClient.send(method: "POST", path: "/v1/auth/logout", extraHeaders: headers)
+    }
+
+    /// Run `attempt` until the server answers 2xx, retrying a transport
+    /// failure, a 429 or a 5xx after `signOutBackoff` (or the server's
+    /// `Retry-After`, capped at `signOutMaxRetryAfter`).
+    private func endServerSessionWithRetry(
+        _ attempt: () async throws -> HTTPURLResponse
+    ) async -> SignOutResult.ServerSession {
+        var index = 0
+        while true {
+            let error: SdkError
+            var wait: TimeInterval?
+            do {
+                let http = try await attempt()
+                let status = http.statusCode
+                if (200..<300).contains(status) { return .ended }
+                let transient = RefreshFailure.isTransientStatus(status)
+                let retryAfter = RefreshFailure.parseRetryAfter(
+                    http.value(forHTTPHeaderField: "Retry-After"),
+                    now: adapter.now()
+                )
+                error = SdkError(
+                    code: transient ? .networkError : .unknown,
+                    reason: transient ? .network : .unknown,
+                    errorMessage: "sign_out_http_\(status)",
+                    httpStatus: status,
+                    retryAfter: retryAfter
+                )
+                if transient { wait = retryAfter }
+            } catch let err as SdkError {
+                error = err
+                if !Self.isRetryableSignOutError(err) { return .notConfirmed(err) }
+            } catch {
+                return .notConfirmed(SdkError(code: .networkError, reason: .network, errorMessage: "sign_out_failed"))
+            }
+            let retryable = error.code == .networkError
+            guard retryable, index < signOutBackoff.count else { return .notConfirmed(error) }
+            let delay = min(wait ?? signOutBackoff[index], signOutMaxRetryAfter)
+            index += 1
+            try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+        }
+    }
+
+    /// A transport failure is worth another attempt; a configuration error (no
+    /// endpoint, no proof) is not.
+    private static func isRetryableSignOutError(_ error: SdkError) -> Bool {
+        error.code == .networkError
+    }
+
+    /// A discovery document that names another issuer or an insecure endpoint:
+    /// a refusal, not an outage, so it is not retried.
+    private static func isUntrustedDiscovery(_ error: SdkError) -> Bool {
+        error.errorMessage == "authorization_server_issuer_mismatch"
+            || error.errorMessage == "authorization_server_endpoint_insecure"
     }
 
     /// Clear ONLY this configuration's local state. Sibling configurations
     /// (different tenants) are unaffected.
     private func clearSession(reason: SdkErrorReason?) async {
         sessionEpoch &+= 1
+        beginLocalEnd()
+        defer { endLocalEnd() }
         let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
         await adapter.storageDelete(key: refreshKey)
         await adapter.storageDelete(key: StorageKeys.oauthClientId(tenantId: configuration.tenantId))
@@ -1179,6 +1518,18 @@ public actor RakomiAuthController {
         await jwksCache.invalidate()
         emit(.signedOut)
         eventBroadcaster.yield(.signedOut(reason: reason))
+    }
+
+    private func beginLocalEnd() {
+        localEndsInProgress += 1
+    }
+
+    private func endLocalEnd() {
+        localEndsInProgress -= 1
+        guard localEndsInProgress == 0 else { return }
+        let waiters = localEndWaiters
+        localEndWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 
     // MARK: - JWT verify + user decode
@@ -1192,7 +1543,9 @@ public actor RakomiAuthController {
             SdkError(code: .codeExchangeFailed, reason: .oauthStateMismatch, errorMessage: message)
         }
         guard payload.exp != nil else { throw refuse("id_token_exp_missing") }
-        if payload.aud.count > 1 {
+        // `azp` names this client when `aud` names more than one party, and
+        // whenever it is present.
+        if payload.aud.count > 1 || payload.raw["azp"] != nil {
             guard case .string(let azp) = payload.raw["azp"], azp == clientId else {
                 throw refuse("id_token_azp_mismatch")
             }
@@ -1202,16 +1555,33 @@ public actor RakomiAuthController {
         }
     }
 
-    /// RFC 7009 revocation of a refresh token, best effort: a missing endpoint
-    /// or a failed request changes nothing for the caller.
-    private func revokeRefreshToken(_ token: String, clientId: String) async {
-        guard let metadata = try? await metadataCache.metadata(),
-            let revocationEndpoint = metadata.revocationEndpoint
-        else { return }
-        _ = try? await httpClient.sendForm(
-            url: revocationEndpoint,
-            fields: ["token": token, "token_type_hint": "refresh_token", "client_id": clientId]
-        )
+    /// RFC 7009 revocation of a refresh token at the `revocation_endpoint` of
+    /// the issuer's discovery document, retried like the rest of sign-out. A
+    /// document that publishes no revocation endpoint is reported, never
+    /// replaced by a guessed URL.
+    @discardableResult
+    private func revokeRefreshToken(_ token: String, clientId: String) async -> SignOutResult.ServerSession {
+        await endServerSessionWithRetry { [self] in
+            let metadata: AuthorizationServerMetadata
+            do {
+                metadata = try await metadataCache.metadata()
+            } catch let err as SdkError where !Self.isUntrustedDiscovery(err) {
+                // Discovery could not be read (offline, an error status, an
+                // unreadable document): retried as a transport failure.
+                throw SdkError(code: .networkError, reason: .network, errorMessage: "discovery_unavailable")
+            }
+            guard let revocationEndpoint = metadata.revocationEndpoint else {
+                throw SdkError(
+                    code: .invalidConfig,
+                    reason: .notConfigured,
+                    errorMessage: "revocation_endpoint_missing"
+                )
+            }
+            return try await httpClient.sendForm(
+                url: revocationEndpoint,
+                fields: ["token": token, "token_type_hint": "refresh_token", "client_id": clientId]
+            ).1
+        }
     }
 
     private func verifyAndDecodeUser(token: String) async throws -> User {
@@ -1266,3 +1636,14 @@ private let httpDateFormatter: DateFormatter = {
     f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
     return f
 }()
+
+/// The first caller of `claim()` wins (resumes a continuation exactly once).
+private actor FirstOf {
+    private var claimed = false
+
+    func claim() -> Bool {
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
