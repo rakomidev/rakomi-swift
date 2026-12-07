@@ -269,11 +269,11 @@ let start = try await RakomiAuth.shared.startDeviceAuthorization()
 ## Distribution
 
 ```
-.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.6.1")
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.7.0")
 ```
 
 Add `RakomiSDK` to your target's dependencies. Releases on this repository are tagged with bare
-SemVer (`X.Y.Z`, no prefix) — e.g. `0.6.1` — matching the `from:` version above.
+SemVer (`X.Y.Z`, no prefix) — e.g. `0.7.0` — matching the `from:` version above.
 
 ## Development
 

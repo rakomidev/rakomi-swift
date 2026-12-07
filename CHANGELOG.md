@@ -16,6 +16,44 @@
 
 API version: /v1
 
+## [0.7.0] - 2026-12-07
+
+API version: /v1
+
+### Added
+
+- `PrivacyInfo.xcprivacy`, a privacy manifest, now ships in the `RakomiSDK` resource bundle, so an
+  app that links the package no longer has to declare the SDK's required-reason API use itself.
+  It states no tracking and no tracking domains; one required-reason API, `UserDefaults`, reason
+  `CA92.1` (the SDK's own fresh-install marker, read and written only by the app that links it); and
+  two collected data types the SDK sends to your Rakomi tenant: email address and user ID, both
+  linked to the user, for app functionality, not used for tracking. Versions up to and including
+  0.6.1 carry no manifest.
+
+### Fixed
+
+- A refresh answer the SDK clears the session for because it cannot use it (a 2xx without an
+  access token, Bearer or DPoP-bound) now also ends the refresh token that answer rotated to, after
+  the local clear: an OAuth client session revokes it (RFC 7009) without waiting. Before, it stayed
+  valid on the server until it expired. A body that names no refresh token sends nothing, and a
+  first-party answer without an access token cannot be ended (the logout needs the access token).
+  A first-party sign-in whose access token fails verification now logs that session out, and a
+  client sign-in answer without an access token revokes the refresh token it carries.
+
+### Security
+
+- **Breaking:** token verification is strict on `aud`, `exp` and `iss`. A token without `aud`, or whose
+  `aud` does not contain the expected audience, is refused (`jwt_aud_mismatch`); a token without `exp`
+  is refused (`jwt_exp_missing`), and `exp` is still checked with the existing clock-skew correction;
+  `iss` must be byte-equal to the configured `issuer` — a trailing-slash difference is refused
+  (`jwt_iss_mismatch`). Configure `issuer` exactly as the `iss` your tokens carry. An ID token without
+  `exp` now reports `jwt_exp_missing` instead of `id_token_exp_missing`.
+- **Breaking:** the discovery document's `issuer` and the authorization response's `iss` are compared
+  with the configured `issuer` exactly (RFC 8414 §3.3, OpenID Connect Discovery 1.0 §4.3, RFC 9207
+  §2.4); one trailing slash is no longer tolerated. A document naming the issuer with a trailing slash
+  is refused (`authorization_server_issuer_mismatch`, `jwks_discovery_issuer_mismatch`), and so is a
+  callback whose `iss` differs by one (`iss_mismatch`).
+
 ## [0.6.1] - 2026-12-06
 
 API version: /v1

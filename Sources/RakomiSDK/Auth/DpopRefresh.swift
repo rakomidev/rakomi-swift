@@ -370,3 +370,28 @@ public enum DpopRefresh {
         SdkError(code: .refreshFailed, reason: .network, errorMessage: message)
     }
 }
+
+/// Forwards refreshes to `base` and keeps the body of the last 2xx answer, so the controller can end
+/// the refresh token of an answer it cannot use.
+actor SuccessBodyRecorder: DpopRefreshTransport {
+    private let base: any DpopRefreshTransport
+    private(set) var successBody: Data?
+
+    init(base: any DpopRefreshTransport) {
+        self.base = base
+    }
+
+    func sendRefresh(
+        refreshToken: String,
+        endpoint: RefreshEndpoint,
+        dpopProof: String?
+    ) async throws -> DpopRefreshHTTPResult {
+        let result = try await base.sendRefresh(
+            refreshToken: refreshToken,
+            endpoint: endpoint,
+            dpopProof: dpopProof
+        )
+        if (200..<300).contains(result.statusCode) { successBody = result.body }
+        return result
+    }
+}

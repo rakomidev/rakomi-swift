@@ -183,7 +183,8 @@ public struct SocialAuth: Sendable {
             )
         }
         if let iss = getter("iss") {
-            guard AuthorizationServerMetadata.sameIssuer(iss, configuration.issuer.absoluteString) else {
+            // RFC 9207 §2.4: simple string comparison, no normalisation.
+            guard iss == configuration.issuer.absoluteString else {
                 throw SdkError(
                     code: .oauthCallbackError,
                     reason: .oauthStateMismatch,

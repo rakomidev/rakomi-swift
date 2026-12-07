@@ -2,6 +2,29 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.6 → 0.7
+
+Update the package requirement to `from: "0.7.0"`.
+
+### Token verification is strict on `aud`, `exp` and `iss`
+
+A token without `aud`, or whose `aud` does not contain the expected audience, is refused
+(`jwt_aud_mismatch`). A token without `exp` is refused (`jwt_exp_missing`); `exp` is still checked
+with the clock-skew correction. `iss` must be byte-equal to the configured `issuer`, so a
+trailing-slash difference is refused (`jwt_iss_mismatch`). Configure `issuer` exactly as the `iss`
+your tokens carry, and make sure your tokens carry `aud` and `exp`. An ID token without `exp` now
+reports `jwt_exp_missing` instead of `id_token_exp_missing`; update any code that matches on the old
+code.
+
+### The discovery `issuer` and the callback `iss` must match exactly
+
+The discovery document's `issuer` and the authorization response's `iss` are compared with the
+configured `issuer` exactly (RFC 8414 §3.3, OpenID Connect Discovery 1.0 §4.3, RFC 9207 §2.4); one
+trailing slash is no longer tolerated. A document that names the issuer with a trailing slash is
+refused (`authorization_server_issuer_mismatch`, `jwks_discovery_issuer_mismatch`), and so is a
+callback whose `iss` differs by one (`iss_mismatch`). Set `issuer` to the exact value your Rakomi
+tenant publishes.
+
 ## 0.5 → 0.6
 
 Update the package requirement to `from: "0.6.1"`.

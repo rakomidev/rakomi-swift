@@ -58,12 +58,6 @@ public struct AuthorizationServerMetadata: Sendable, Equatable, Decodable {
             + [revocationEndpoint, endSessionEndpoint].compactMap { $0 }
         return endpoints.allSatisfy(RakomiAuthConfiguration.isSecureOrLoopback)
     }
-
-    /// Two issuer identifiers name the same issuer: exact equality, with one
-    /// trailing slash the only leniency.
-    static func sameIssuer(_ a: String, _ b: String) -> Bool {
-        a == b || a == b + "/" || a + "/" == b
-    }
 }
 
 /// Fetches and caches the metadata document for one configuration.
@@ -108,7 +102,8 @@ actor AuthorizationServerMetadataCache {
         }
         // A document naming another issuer is not this issuer's: using its
         // endpoints would sign the user in somewhere the app did not configure.
-        guard AuthorizationServerMetadata.sameIssuer(fetched.issuer, issuer.absoluteString) else {
+        // RFC 8414 §3.3: identical, so a trailing slash is another issuer.
+        guard fetched.issuer == issuer.absoluteString else {
             throw SdkError(
                 code: .invalidConfig,
                 reason: .notConfigured,

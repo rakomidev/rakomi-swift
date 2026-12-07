@@ -530,4 +530,149 @@ final class OAuthClientSessionTests: XCTestCase {
         let marker = await h.adapter.storageRead(key: h.clientKey)
         XCTAssertNil(marker)
     }
+
+    // MARK: An answer the SDK cannot use
+
+    private func answer(_ body: String) -> DpopRefreshHTTPResult {
+        DpopRefreshHTTPResult(
+            statusCode: 200,
+            body: Data(body.utf8),
+            dpopNonce: nil,
+            useDpopNonceChallenge: false,
+            dpopProofRejected: false
+        )
+    }
+
+    /// The requests to the API host, once `count` of them arrived (or the wait ran out).
+    private func apiRequests(_ fixtures: Fixtures, atLeast count: Int) async throws -> [SeenRequest] {
+        let host = URL(string: fixtures.issuer)!.host
+        for _ in 0..<100 {
+            let api = RecordingURLProtocol.requests().filter { $0.url.host == host }
+            if api.count >= count { return api }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return RecordingURLProtocol.requests().filter { $0.url.host == host }
+    }
+
+    func testAClientRefreshAnswerWithoutAnAccessTokenClearsTheSessionThenRevokesTheRotatedToken() async throws {
+        let fixtures = try Fixtures.load()
+        let h = try await makeHarness(
+            [answer(#"{"refresh_token":"rt_rotated_unusable","token_type":"Bearer"}"#)],
+            fixtures: fixtures
+        )
+        RecordingURLProtocol.respond(h.revocationEndpoint.absoluteString)
+        try await signIn(h, fixtures: fixtures, oauthClientId: clientId)
+
+        do {
+            _ = try await h.controller.refresh(force: true)
+            XCTFail("an unusable answer was accepted")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.errorMessage, "refresh_response_unreadable")
+        }
+
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertNil(stored)
+        let api = try await apiRequests(fixtures, atLeast: 1)
+        XCTAssertEqual(api.map(\.url.path), ["/oauth/revoke"])
+        XCTAssertEqual(
+            formFields(try XCTUnwrap(api.first).body),
+            ["token": "rt_rotated_unusable", "token_type_hint": "refresh_token", "client_id": clientId]
+        )
+    }
+
+    func testADpopBoundClientRefreshAnswerWithoutAnAccessTokenRevokesTheRotatedToken() async throws {
+        let fixtures = try Fixtures.load()
+        let h = try await makeHarness(
+            [answer(#"{"refresh_token":"rt_rotated_unusable","token_type":"DPoP"}"#)],
+            fixtures: fixtures
+        )
+        RecordingURLProtocol.respond(h.revocationEndpoint.absoluteString)
+        try await signIn(h, fixtures: fixtures, oauthClientId: clientId)
+        let session = try await h.controller.enableDpop(prover: CryptoKitDpopProver(preferSecureEnclave: false))
+        await session.observeTokenType("DPoP", attachedProof: true)
+
+        _ = try? await h.controller.refresh(force: true)
+
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertNil(stored)
+        let api = try await apiRequests(fixtures, atLeast: 1)
+        XCTAssertEqual(api.map(\.url.path), ["/oauth/revoke"])
+        XCTAssertEqual(formFields(try XCTUnwrap(api.first).body)["token"], "rt_rotated_unusable")
+    }
+
+    func testAnUnreadableRefreshAnswerSendsNothing() async throws {
+        let fixtures = try Fixtures.load()
+        let h = try await makeHarness([answer("<html>")], fixtures: fixtures)
+        RecordingURLProtocol.respond(h.revocationEndpoint.absoluteString)
+        try await signIn(h, fixtures: fixtures, oauthClientId: clientId)
+
+        _ = try? await h.controller.refresh(force: true)
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let api = RecordingURLProtocol.requests().filter { $0.url.host == URL(string: fixtures.issuer)!.host }
+        XCTAssertEqual(api.map(\.url.path), [])
+        let tokens = await h.transport.tokens
+        XCTAssertEqual(tokens, ["rt_signed_in"], "the consumed refresh token was presented again")
+    }
+
+    func testAFirstPartyRefreshAnswerWithoutAnAccessTokenSendsNothing() async throws {
+        let fixtures = try Fixtures.load()
+        let h = try await makeHarness([answer(#"{"refresh_token":"rt_rotated_unusable"}"#)], fixtures: fixtures)
+        RecordingURLProtocol.respond("\(fixtures.issuer)/v1/auth/logout", status: 204, body: Data())
+        try await signIn(h, fixtures: fixtures, oauthClientId: nil)
+
+        _ = try? await h.controller.refresh(force: true)
+
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertNil(stored)
+        let api = RecordingURLProtocol.requests().filter { $0.url.host == URL(string: fixtures.issuer)!.host }
+        XCTAssertEqual(api.map(\.url.path), [], "a first-party answer without an access token cannot be ended")
+    }
+
+    func testAFirstPartySignInWhoseAccessTokenFailsVerificationIsLoggedOut() async throws {
+        let fixtures = try Fixtures.load()
+        let h = try await makeHarness([], fixtures: fixtures)
+        RecordingURLProtocol.respond("\(fixtures.issuer)/v1/auth/logout", status: 204, body: Data())
+        let forged = fixtures.token + "x"
+
+        do {
+            try await h.controller.completeSignIn(
+                accessToken: forged,
+                refreshToken: "rt_issued",
+                expiresIn: 3600,
+                oauthClientId: nil
+            )
+            XCTFail("a token that fails verification was accepted")
+        } catch {}
+
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertNil(stored)
+        let api = try await apiRequests(fixtures, atLeast: 1)
+        XCTAssertEqual(api.map(\.url.path), ["/v1/auth/logout"])
+        XCTAssertEqual(try XCTUnwrap(api.first).headers["Authorization"], "Bearer \(forged)")
+    }
+
+    func testAClientSignInAnswerWithoutAnAccessTokenRevokesItsRefreshToken() async throws {
+        let fixtures = try Fixtures.load()
+        let h = try await makeHarness([], fixtures: fixtures)
+        RecordingURLProtocol.respond(h.revocationEndpoint.absoluteString)
+        let response = try JSONDecoder().decode(
+            APITokenResponse.self,
+            from: Data(#"{"refresh_token":"rt_issued","token_type":"Bearer"}"#.utf8)
+        )
+
+        do {
+            try await h.controller.completeSignIn(
+                from: response,
+                fallbackReason: .signInFailed,
+                oauthClientId: clientId
+            )
+            XCTFail("an answer without an access token was accepted")
+        } catch {}
+
+        let api = try await apiRequests(fixtures, atLeast: 1)
+        XCTAssertEqual(api.map(\.url.path), ["/oauth/revoke"])
+        XCTAssertEqual(formFields(try XCTUnwrap(api.first).body)["token"], "rt_issued")
+    }
 }
