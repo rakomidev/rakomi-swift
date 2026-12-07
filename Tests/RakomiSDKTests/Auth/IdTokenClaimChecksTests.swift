@@ -211,7 +211,7 @@ final class IdTokenClaimChecksTests: XCTestCase {
     }
 
     func testAnIdTokenWithoutExpiryIsRefused() async throws {
-        try await assertRefused(idToken: try token(["exp": nil]), message: "id_token_exp_missing")
+        try await assertRefused(idToken: try token(["exp": nil]), message: "jwt_exp_missing")
     }
 
     func testAnAzpOfAnotherClientIsRefusedForASingleAudience() async throws {

@@ -6,8 +6,10 @@
 // `RS256` is
 // hardcoded (RFC 9068).
 //
-// `aud` accepts BOTH scalar string AND array form per RFC 7519 §4.1.3.
-// `nbf` is validated only if present (RFC 7519 §4.1.5).
+// `iss` is required and byte-equal to the configured issuer. `aud` is
+// required and must contain the expected audience, in scalar string OR array
+// form (RFC 7519 §4.1.3). `exp` is required (RFC 9068 §2.2). `nbf` is
+// validated only if present (RFC 7519 §4.1.5).
 
 import Foundation
 
@@ -53,13 +55,14 @@ struct VerifiedJWT: Sendable {
 
 enum JWTVerifier {
     /// Verify `token` using JWKS. Throws `SdkError` on failure.
-    /// `expectedIssuer` and `expectedAudience` are checked on the payload.
+    /// `iss` must equal `expectedIssuer` exactly, `aud` must contain
+    /// `expectedAudience`, and `exp` must be present and in the future.
     /// `now` is wall-clock with skew already subtracted by caller.
     static func verify(
         token: String,
         jwks: JWKSet,
         expectedIssuer: URL,
-        expectedAudience: String?,
+        expectedAudience: String,
         now: Date = Date()
     ) throws -> VerifiedJWT {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
@@ -106,13 +109,11 @@ enum JWTVerifier {
         let claims = try Self.decodeClaims(raw)
         let payload = try Self.parsePayload(raw: raw, claims: claims)
 
-        // Verify iss: required, and equal to the expected issuer (a single
-        // trailing slash is the only leniency). A token without `iss` is
-        // rejected — keys are bound to an issuer, so an issuer-less token has
-        // no key set it could legitimately belong to.
-        guard let iss = payload.iss,
-            AuthorizationServerMetadata.sameIssuer(iss, expectedIssuer.absoluteString)
-        else {
+        // Verify iss: required, and byte-equal to the expected issuer (no
+        // trailing-slash leniency). A token without `iss` is rejected — keys
+        // are bound to an issuer, so an issuer-less token has no key set it
+        // could legitimately belong to.
+        guard let iss = payload.iss, iss == expectedIssuer.absoluteString else {
             throw SdkError(
                 code: .codeExchangeFailed,
                 reason: .oauthStateMismatch,
@@ -120,10 +121,10 @@ enum JWTVerifier {
             )
         }
 
-        // Verify aud (scalar OR array; SDK normalizes to array on parse).
-        if let expectedAudience, !payload.aud.isEmpty,
-            !payload.aud.contains(expectedAudience)
-        {
+        // Verify aud: required, and containing the expected audience (scalar
+        // OR array; normalized to an array on parse). A token without `aud`
+        // names no recipient, so it is not a token for this one.
+        guard payload.aud.contains(expectedAudience) else {
             throw SdkError(
                 code: .codeExchangeFailed,
                 reason: .oauthStateMismatch,
@@ -131,8 +132,15 @@ enum JWTVerifier {
             )
         }
 
-        // Verify exp
-        if let exp = payload.exp, now >= exp {
+        // Verify exp: required. A token without `exp` would never expire.
+        guard let exp = payload.exp else {
+            throw SdkError(
+                code: .codeExchangeFailed,
+                reason: .invalidCredentials,
+                errorMessage: "jwt_exp_missing"
+            )
+        }
+        if now >= exp {
             throw SdkError(
                 code: .codeExchangeFailed,
                 reason: .sessionExpired,

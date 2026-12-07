@@ -152,6 +152,22 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
         }
     }
 
+    /// RFC 8414 §3.3: identical, so a trailing slash names another issuer.
+    func testADocumentNamingTheIssuerWithATrailingSlashIsRefused() async throws {
+        DiscoveryURLProtocol.respond(
+            "\(tenantIssuer)/.well-known/openid-configuration",
+            json: document(issuer: tenantIssuer + "/")
+        )
+        let ctrl = try controller(issuer: tenantIssuer)
+        do {
+            _ = try await ctrl.authorizationServerMetadata()
+            XCTFail("a document whose issuer differs by a trailing slash must not be used")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.code, .invalidConfig)
+            XCTAssertEqual(err.redactedMessage, "authorization_server_issuer_mismatch")
+        }
+    }
+
     func testARefreshUnderAnUntrustedDocumentIsAConfigurationErrorNotATransientOne() async throws {
         DiscoveryURLProtocol.respond(
             "\(tenantIssuer)/.well-known/openid-configuration",
@@ -218,6 +234,14 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
             query: "&iss=\(encoded)&iss=https%3A%2F%2Fevil.example"
         )
         XCTAssertEqual(err?.redactedMessage, "iss_duplicate")
+        XCTAssertFalse(DiscoveryURLProtocol.requested().contains { $0.path == "/oauth/token" })
+    }
+
+    /// RFC 9207 §2.4: `iss` is compared by simple string comparison.
+    func testAnIssDifferingOnlyByATrailingSlashIsRefused() async throws {
+        let encoded = (tenantIssuer + "/").addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let err = try await callbackError(issuer: tenantIssuer, query: "&iss=\(encoded)")
+        XCTAssertEqual(err?.redactedMessage, "iss_mismatch")
         XCTAssertFalse(DiscoveryURLProtocol.requested().contains { $0.path == "/oauth/token" })
     }
 

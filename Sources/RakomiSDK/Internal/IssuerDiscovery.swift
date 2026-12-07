@@ -35,13 +35,13 @@ enum IssuerDiscovery {
     }
 
     /// Read `jwks_uri` from a discovery document fetched for `issuer`. Its
-    /// `issuer` must equal the expected one exactly (one trailing slash is the
-    /// only leniency); `jwks_uri` must be https (plain http only on a loopback
-    /// host), the rule every discovered endpoint follows.
+    /// `issuer` must be identical to the expected one (OIDC Discovery §4.3; a
+    /// trailing slash is another issuer); `jwks_uri` must be https (plain http
+    /// only on a loopback host), the rule every discovered endpoint follows.
     static func extractJWKSURI(document: Data, issuer: URL) throws -> URL {
         let object = try? JSONSerialization.jsonObject(with: document) as? [String: Any]
         guard let docIssuer = object?["issuer"] as? String,
-            AuthorizationServerMetadata.sameIssuer(docIssuer, issuer.absoluteString)
+            docIssuer == issuer.absoluteString
         else {
             throw SdkError(
                 code: .networkError,

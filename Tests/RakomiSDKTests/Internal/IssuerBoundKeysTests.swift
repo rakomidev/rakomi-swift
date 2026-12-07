@@ -21,9 +21,11 @@ final class IssuerBoundKeysTests: XCTestCase {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private func claims(iss: String?) -> [String: Any] {
+    private func claims(iss: String?, withAud: Bool = true, withExp: Bool = true) -> [String: Any] {
         let now = Date().timeIntervalSince1970
-        var c: [String: Any] = ["sub": "u1", "aud": audience, "iat": now, "exp": now + 600]
+        var c: [String: Any] = ["sub": "u1", "iat": now]
+        if withAud { c["aud"] = audience }
+        if withExp { c["exp"] = now + 600 }
         if let iss { c["iss"] = iss }
         return c
     }
@@ -85,8 +87,19 @@ final class IssuerBoundKeysTests: XCTestCase {
     }
 
     /// A token signed with an RSA key: `alg`/`kid` go in the header, `iss` in the claims.
-    private func signedRSA(_ key: SecKey, alg: String, kid: String, iss: String?) throws -> String {
-        let input = try signingInput(alg: alg, kid: kid, claims: claims(iss: iss))
+    private func signedRSA(
+        _ key: SecKey,
+        alg: String,
+        kid: String,
+        iss: String?,
+        withAud: Bool = true,
+        withExp: Bool = true
+    ) throws -> String {
+        let input = try signingInput(
+            alg: alg,
+            kid: kid,
+            claims: claims(iss: iss, withAud: withAud, withExp: withExp)
+        )
         return try signRSA(key, input: input, pss: alg == "PS256")
     }
 
@@ -132,12 +145,23 @@ final class IssuerBoundKeysTests: XCTestCase {
         XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(http.utf8), issuer: issuer))
     }
 
-    func testOneTrailingSlashIsTheOnlyIssuerLeniency() throws {
-        XCTAssertTrue(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x", "https://a.example/t/x"))
-        XCTAssertTrue(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x/", "https://a.example/t/x"))
-        XCTAssertTrue(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x", "https://a.example/t/x/"))
-        XCTAssertFalse(AuthorizationServerMetadata.sameIssuer("https://a.example/t/x//", "https://a.example/t/x"))
-        XCTAssertFalse(AuthorizationServerMetadata.sameIssuer("/https://a.example/t/x", "https://a.example/t/x"))
+    /// RFC 8414 §3.3 / OIDC Discovery §4.3: the document's `issuer` is
+    /// identical to the expected one; a trailing slash is another issuer.
+    func testDiscoveryIssuerMustBeIdentical() throws {
+        let exact = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"https://keys.example.test/j"}"#
+        XCTAssertEqual(
+            try IssuerDiscovery.extractJWKSURI(document: Data(exact.utf8), issuer: issuer).absoluteString,
+            "https://keys.example.test/j"
+        )
+        let slashed =
+            #"{"issuer":"https://auth.example.test/t/tn_abc/test/","jwks_uri":"https://keys.example.test/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(slashed.utf8), issuer: issuer)) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
+        }
+        let slashedIssuer = URL(string: "https://auth.example.test/t/tn_abc/test/")!
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(exact.utf8), issuer: slashedIssuer)) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
+        }
         let doubled =
             #"{"issuer":"https://auth.example.test/t/tn_abc/test//","jwks_uri":"https://keys.example.test/j"}"#
         XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(doubled.utf8), issuer: issuer)) {
@@ -216,13 +240,33 @@ final class IssuerBoundKeysTests: XCTestCase {
         }
     }
 
-    func testAnIssWithMoreThanOneExtraSlashIsRejected() throws {
+    /// A token's `iss` is compared byte for byte with the configured issuer:
+    /// even one trailing slash of difference is another issuer.
+    func testAnIssDifferingByATrailingSlashIsRejected() throws {
         let (rsaPriv, rsJWK) = try makeRSAKey(kid: "k-rs", alg: "RS256")
         let slashed = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: issuer.absoluteString + "/")
-        XCTAssertNoThrow(try verify(slashed, keys: [rsJWK]))
+        XCTAssertThrowsError(try verify(slashed, keys: [rsJWK])) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwt_iss_mismatch")
+        }
         let doubled = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: issuer.absoluteString + "//")
         XCTAssertThrowsError(try verify(doubled, keys: [rsJWK])) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwt_iss_mismatch")
+        }
+    }
+
+    func testATokenWithoutAudIsRejected() throws {
+        let (rsaPriv, rsJWK) = try makeRSAKey(kid: "k-rs", alg: "RS256")
+        let token = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: issuer.absoluteString, withAud: false)
+        XCTAssertThrowsError(try verify(token, keys: [rsJWK])) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwt_aud_mismatch")
+        }
+    }
+
+    func testATokenWithoutExpIsRejected() throws {
+        let (rsaPriv, rsJWK) = try makeRSAKey(kid: "k-rs", alg: "RS256")
+        let token = try signedRSA(rsaPriv, alg: "RS256", kid: "k-rs", iss: issuer.absoluteString, withExp: false)
+        XCTAssertThrowsError(try verify(token, keys: [rsJWK])) {
+            XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwt_exp_missing")
         }
     }
 

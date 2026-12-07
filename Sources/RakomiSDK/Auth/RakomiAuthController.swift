@@ -630,17 +630,20 @@ public actor RakomiAuthController {
         let user: User
         var keptIdToken: String?
         do {
-            let access = try await verify(token: accessToken, audience: configuration.audience, audienceRequired: false)
+            let access = try await verify(token: accessToken, audience: configuration.audience)
             user = access.user
             if let idToken, let oauthClientId {
                 try await verifyIdToken(idToken, clientId: oauthClientId, accessTokenSubject: access.payload.sub)
                 keptIdToken = idToken
             }
         } catch {
-            // The server has issued a refresh token the SDK will not keep;
-            // left alone it would stay valid server-side until it expires.
+            // The server has issued a session the SDK will not keep; left
+            // alone it would stay valid server-side until it expires. A
+            // first-party one is logged out with its access token, without waiting.
             if let refreshToken, let oauthClientId {
                 await revokeRefreshToken(refreshToken, clientId: oauthClientId)
+            } else if oauthClientId == nil {
+                Task { _ = await self.logoutFirstParty(accessToken: accessToken) }
             }
             throw error
         }
@@ -746,6 +749,13 @@ public actor RakomiAuthController {
         oauthClientId: String?
     ) async throws {
         guard let accessToken = response.accessToken, let expiresIn = response.expiresIn else {
+            // A client session's refresh token is ended (a first-party one cannot be ended without
+            // an access token; with one, it is logged out).
+            if let oauthClientId, let refreshToken = response.refreshToken, !refreshToken.isEmpty {
+                Task { _ = await self.revokeRefreshToken(refreshToken, clientId: oauthClientId) }
+            } else if oauthClientId == nil, let accessToken = response.accessToken {
+                Task { _ = await self.logoutFirstParty(accessToken: accessToken) }
+            }
             throw SdkError(
                 code: fallbackReason,
                 reason: .invalidCredentials,
@@ -898,8 +908,17 @@ public actor RakomiAuthController {
                     // A success the SDK cannot read: the server has consumed the
                     // presented refresh token. Presenting it again would be a
                     // reuse, which revokes every session of the user, so the
-                    // session ends locally and the token is never re-sent.
+                    // session ends locally and the token is never re-sent. The
+                    // refresh token it rotated to, when the body still names
+                    // one, is ended after the local clear.
+                    let endedMeanwhile = epoch != sessionEpoch
                     await clearSessionIfCurrent(epoch: epoch, reason: .refreshRevoked)
+                    await endUnusableAnswer(
+                        rotatedRefreshToken: Self.refreshTokenIn(http.body),
+                        endpoint: endpoint,
+                        epoch: epoch,
+                        endedMeanwhile: endedMeanwhile
+                    )
                     throw SdkError(
                         code: .refreshFailed,
                         reason: .refreshRevoked,
@@ -968,8 +987,10 @@ public actor RakomiAuthController {
         session: DpopSession,
         epoch: UInt64
     ) async throws -> Session {
+        // The 2xx body is kept: one the SDK cannot use may still name the token it rotated to.
+        let transport = SuccessBodyRecorder(base: dpopTransport)
         let outcome = await DpopRefresh.refresh(
-            transport: dpopTransport,
+            transport: transport,
             refreshToken: token,
             endpoint: endpoint,
             session: session,
@@ -993,7 +1014,16 @@ public actor RakomiAuthController {
         case .failure(let err):
             switch err.reason {
             case .invalidDpopProof, .invalidRefreshToken:
+                let endedMeanwhile = epoch != sessionEpoch
                 await clearSessionIfCurrent(epoch: epoch, reason: .refreshRevoked)
+                if err.errorMessage == "refresh_decode_failed", let body = await transport.successBody {
+                    await endUnusableAnswer(
+                        rotatedRefreshToken: Self.refreshTokenIn(body),
+                        endpoint: endpoint,
+                        epoch: epoch,
+                        endedMeanwhile: endedMeanwhile
+                    )
+                }
             default:
                 // dpop_prover_unavailable / network / a non-definitive rejection —
                 // keep the session, the stored credential and the key binding.
@@ -1120,6 +1150,34 @@ public actor RakomiAuthController {
     private func clearSessionIfCurrent(epoch: UInt64, reason: SdkErrorReason) async {
         guard epoch == sessionEpoch else { return }
         await clearSession(reason: reason)
+    }
+
+    /// End the refresh token of a 2xx refresh answer the SDK cannot use, after the local clear: the
+    /// server rotated to it, so left alone it would stay valid until it expires. A client session
+    /// revokes it (RFC 7009) without waiting; when the session had already ended (a sign-out waits
+    /// for this refresh) the outcome is awaited and kept for that sign-out. A first-party session
+    /// cannot be ended without the access token the answer lacks, and a body that names no refresh
+    /// token sends nothing.
+    private func endUnusableAnswer(
+        rotatedRefreshToken: String?,
+        endpoint: RefreshEndpoint,
+        epoch: UInt64,
+        endedMeanwhile: Bool
+    ) async {
+        guard let rotatedRefreshToken, case .tokenEndpoint(_, let clientId) = endpoint else { return }
+        if endedMeanwhile {
+            lateRefreshEnd = (epoch: epoch, end: await revokeRefreshToken(rotatedRefreshToken, clientId: clientId))
+        } else {
+            Task { _ = await self.revokeRefreshToken(rotatedRefreshToken, clientId: clientId) }
+        }
+    }
+
+    /// The non-empty `refresh_token` of a token-endpoint body, if the body is a JSON object naming one.
+    private static func refreshTokenIn(_ body: Data) -> String? {
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+            let token = object["refresh_token"] as? String, !token.isEmpty
+        else { return nil }
+        return token
     }
 
     /// Where the stored session refreshes: the token endpoint the server
@@ -1535,14 +1593,13 @@ public actor RakomiAuthController {
     // MARK: - JWT verify + user decode
 
     /// OpenID Connect Core §3.1.3.7 checks of the code exchange's ID token,
-    /// beyond signature, `iss` and `aud`. `nonce` is not checked: the SDK sends
+    /// beyond signature, `iss`, `aud` and `exp`. `nonce` is not checked: the SDK sends
     /// none (PKCE binds the code to this flow).
     private func verifyIdToken(_ idToken: String, clientId: String, accessTokenSubject: String?) async throws {
-        let payload = try await verify(token: idToken, audience: clientId, audienceRequired: true).payload
+        let payload = try await verify(token: idToken, audience: clientId).payload
         func refuse(_ message: String) -> SdkError {
             SdkError(code: .codeExchangeFailed, reason: .oauthStateMismatch, errorMessage: message)
         }
-        guard payload.exp != nil else { throw refuse("id_token_exp_missing") }
         // `azp` names this client when `aud` names more than one party, and
         // whenever it is present.
         if payload.aud.count > 1 || payload.raw["azp"] != nil {
@@ -1585,13 +1642,20 @@ public actor RakomiAuthController {
     }
 
     private func verifyAndDecodeUser(token: String) async throws -> User {
-        try await verify(token: token, audience: configuration.audience, audienceRequired: false).user
+        try await verify(token: token, audience: configuration.audience).user
     }
 
-    /// Verify `token` against the configured issuer's keys, `iss` and
-    /// `audience`. `audienceRequired` refuses a token without `aud` (an ID
-    /// token always names its client).
-    private func verify(token: String, audience: String?, audienceRequired: Bool) async throws -> VerifiedJWT {
+    /// Verify `token` against the configured issuer's keys, `iss` (exact),
+    /// `aud` (required, containing `audience`) and `exp` (required). No
+    /// expected audience means nothing verifies.
+    private func verify(token: String, audience: String?) async throws -> VerifiedJWT {
+        guard let audience else {
+            throw SdkError(
+                code: .codeExchangeFailed,
+                reason: .oauthStateMismatch,
+                errorMessage: "jwt_aud_mismatch"
+            )
+        }
         let jwks = try await jwksCache.fetch(force: false)
         let now = adapter.now().addingTimeInterval(TimeInterval(clockSkewMs) / 1000)
         let verified: VerifiedJWT
@@ -1612,13 +1676,6 @@ public actor RakomiAuthController {
                 expectedIssuer: configuration.issuer,
                 expectedAudience: audience,
                 now: now
-            )
-        }
-        if audienceRequired, verified.payload.aud.isEmpty {
-            throw SdkError(
-                code: .codeExchangeFailed,
-                reason: .oauthStateMismatch,
-                errorMessage: "jwt_aud_mismatch"
             )
         }
         return verified
