@@ -111,6 +111,12 @@ public struct DeviceCode: Sendable {
                     guard let access = resp.accessToken,
                         let expiresIn = resp.expiresIn
                     else {
+                        // Nothing of an unreadable answer is kept: its tokens are ended.
+                        await controller.endUnusedTokens(
+                            accessToken: resp.accessToken,
+                            refreshToken: resp.refreshToken,
+                            oauthClientId: nil
+                        )
                         await controller.emit(
                             .error(
                                 SdkError(
@@ -128,7 +134,8 @@ public struct DeviceCode: Sendable {
                         expiresIn: TimeInterval(expiresIn),
                         // The publishable-key device flow issues a first-party
                         // session (no OAuth client): it refreshes at /v1/auth/refresh.
-                        oauthClientId: nil
+                        oauthClientId: nil,
+                        tokenType: resp.tokenType
                     )
                     return
                 }

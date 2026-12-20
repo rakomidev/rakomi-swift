@@ -29,6 +29,11 @@ public actor RakomiAuthController {
     nonisolated let httpClient: HTTPClient
     public nonisolated let oauthStore: OAuthStateStore
     nonisolated let jwksCache: JWKSCache
+    /// The key-set session this controller built (`nil` when one was passed in);
+    /// ended on deinit, since a URLSession keeps its delegate until invalidated.
+    /// Only `jwksCache` uses it, and nothing outside the controller keeps
+    /// `jwksCache`; a cache that outlives its controller must take this over.
+    private nonisolated let ownedJWKSSession: URLSession?
     nonisolated let metadataCache: AuthorizationServerMetadataCache
 
     private var current: AuthState = .loading
@@ -57,9 +62,13 @@ public actor RakomiAuthController {
     // authenticated session. Created at issuance so the server binds
     // `dpop_jkt` to the key it sees at sign-in, then re-used on EVERY refresh — a
     // fresh key on refresh would be a `jkt` mismatch → mass-lockout, the exact
-    // failure this design prevents. `nil` ⇒ DPoP not enabled / cold-start unbound;
-    // the refresh path is a plain Bearer refresh (the negative branch is real).
+    // failure this design prevents. The key and the bound `jkt` are stored while the
+    // session is bound, so a restart restores them (`enableDpop`). `nil` ⇒ DPoP not
+    // enabled by the app: a session that was never bound refreshes as plain Bearer; a
+    // stored session that IS bound is never refreshed without it.
     private var dpopSession: DpopSession?
+    /// Set when a session ends: its key must not bind the next one (rotated at the next sign-in).
+    private var dpopKeyNeedsRotation = false
     /// Lazily-built production transport over the long-lived `HTTPClient`.
     private lazy var dpopTransport: any DpopRefreshTransport =
         HTTPClientDpopRefreshTransport(httpClient: httpClient)
@@ -158,7 +167,8 @@ public actor RakomiAuthController {
         configuration: RakomiAuthConfiguration,
         adapter: any RakomiNativeAdapter,
         jwksSession: URLSession?,
-        apiSession: URLSession? = nil
+        apiSession: URLSession? = nil,
+        oauthFlowStorage: (any OAuthFlowStorage)? = nil
     ) {
         self.configuration = configuration
         self.adapter = adapter
@@ -171,7 +181,7 @@ public actor RakomiAuthController {
 
         // KeychainStorage created here for OAuth state + JWKS cache.
         let storage = KeychainStorage(accessGroup: configuration.keychainAccessGroup)
-        self.oauthStore = OAuthStateStore(storage: storage)
+        self.oauthStore = OAuthStateStore(flowStorage: oauthFlowStorage ?? storage)
         self.metadataCache = AuthorizationServerMetadataCache(
             httpClient: self.httpClient,
             issuer: configuration.issuer,
@@ -180,6 +190,10 @@ public actor RakomiAuthController {
                 apiBaseURL: configuration.apiBaseURL
             )
         )
+        let keySetSession =
+            jwksSession
+            ?? makeRakomiURLSession(certificateFingerprints: configuration.certificateFingerprints)
+        self.ownedJWKSSession = jwksSession == nil ? keySetSession : nil
         // The JWKS fetch MUST be pinned on the same fingerprints as the API
         // calls, so the session is passed in explicitly and never left to a
         // pinning-free default: a key set fetched over an unpinned connection
@@ -195,12 +209,13 @@ public actor RakomiAuthController {
                         apiBaseURL: configuration.apiBaseURL
                     )
                 ),
-            session: jwksSession
-                ?? makeRakomiURLSession(
-                    certificateFingerprints: configuration.certificateFingerprints
-                )
+            session: keySetSession
         )
 
+    }
+
+    deinit {
+        ownedJWKSSession?.finishTasksAndInvalidate()
     }
 
     // MARK: - Hydration
@@ -383,23 +398,38 @@ public actor RakomiAuthController {
 
     // MARK: - DPoP enablement
 
-    /// Enable RFC 9449 DPoP-bound refresh for this controller. Creates the ONE
-    /// session keypair (generated eagerly inside the prover) and the `DpopSession`
-    /// handle that the issuance + every refresh share. Call once before sign-in.
-    /// `prover` defaults to a fresh `CryptoKitDpopProver` (Secure-Enclave-backed
-    /// where available, in-heap residual otherwise). The session is NOT bound until
-    /// the server confirms `token_type == "DPoP"` on a token response.
+    /// Enable RFC 9449 DPoP for this controller: the first-party sign-in routes, the OAuth code
+    /// exchange and every refresh present a proof from ONE session keypair. Call it once, before
+    /// sign-in AND before `hydrate()` on every launch.
+    ///
+    /// Without a `prover` the key stored by the previous launch is restored (see
+    /// `PersistableDpopProver`); with none stored, or one that cannot be loaded, a new
+    /// `CryptoKitDpopProver` is created (Secure-Enclave-backed where available, in-heap residual
+    /// otherwise). A stored bound session whose key is not the key it was bound to is reported as
+    /// `dpopKeyLost` at its next refresh and ended: it is never refreshed without a proof.
+    /// A `prover` the app passes is used as is; if it is a `PersistableDpopProver` its key is
+    /// stored, otherwise the app must hand back the same key on every launch.
+    /// The session is NOT bound until the server confirms `token_type == "DPoP"` on a token response.
     @discardableResult
     public func enableDpop(
         prover: (any DpopProver)? = nil,
         onDowngrade: (@Sendable (DpopDowngradeReason) -> Void)? = nil
-    ) throws -> DpopSession {
-        let resolvedProver: any DpopProver = try prover ?? CryptoKitDpopProver()
+    ) async throws -> DpopSession {
+        let tenantId = configuration.tenantId
+        var resolvedProver: (any DpopProver)? = prover
+        if resolvedProver == nil,
+            let stored = await adapter.storageRead(key: StorageKeys.dpopKey(tenantId: tenantId))
+        {
+            resolvedProver = try? CryptoKitDpopProver(restoring: stored)
+        }
         let session = DpopSession(
-            prover: resolvedProver,
+            prover: try resolvedProver ?? CryptoKitDpopProver(),
             baseURL: configuration.apiBaseURL.absoluteString,
             onDowngrade: onDowngrade
         )
+        if let persistedJkt = await adapter.storageRead(key: StorageKeys.dpopBoundJkt(tenantId: tenantId)) {
+            await session.restoreBinding(persistedJkt: persistedJkt)
+        }
         self.dpopSession = session
         return session
     }
@@ -423,14 +453,81 @@ public actor RakomiAuthController {
     /// Read-only access to the current DPoP session (for tests / bound-state probes).
     public func currentDpopSession() -> DpopSession? { dpopSession }
 
-    /// Attach a DPoP proof at issuance: mint a proof bound to the
-    /// session key against the token endpoint and observe the resulting `token_type`
-    /// so the server records `dpop_jkt` for this key. Returns the proof to attach as
-    /// the `DPoP` header on the issuance request, or `nil` if DPoP is not enabled.
-    /// The proof STRING is never logged.
-    public func issuanceProof(htm: String = "POST", target: String = "/v1/auth/token") async -> String? {
+    /// A DPoP proof for a sign-in request to `target` (a path of the API or an absolute URL): the
+    /// value of its `DPoP` header (RFC 9449 §4.2, no `ath`: no access token yet). `nil` when DPoP
+    /// is not enabled. A proof that cannot be built throws `dpopProverUnavailable`; the request is
+    /// never sent without it. The proof is never logged.
+    public func issuanceProof(htm: String = "POST", target: String) async throws -> String? {
         guard let dpopSession else { return nil }
-        return try? await dpopSession.resolveProof(htm: htm, target: target)
+        do {
+            try await rotateDpopKeyIfNeeded()
+            let proof = try await dpopSession.resolveProof(htm: htm, target: target)
+            if !proof.isEmpty { return proof }
+        } catch {}
+        throw SdkError(
+            code: .signInFailed,
+            reason: .dpopProverUnavailable,
+            errorMessage: "sign_in_dpop_proof_unavailable"
+        )
+    }
+
+    /// A session ended since the key last signed: the next one gets a new key, so no two sessions
+    /// share one. Not possible for a prover that is not a `PersistableDpopProver` (the app owns it).
+    private func rotateDpopKeyIfNeeded() async throws {
+        guard dpopKeyNeedsRotation, let dpopSession else { return }
+        try await dpopSession.rotateKey()
+        dpopKeyNeedsRotation = false
+    }
+
+    /// The `DPoP` header of a sign-in POST to the first-party route `path`, `nil` without DPoP.
+    func dpopSignInHeaders(path: String) async throws -> [String: String]? {
+        try await issuanceProof(htm: "POST", target: path).map { ["DPoP": $0] }
+    }
+
+    /// The OAuth code exchange (RFC 6749 §4.1.3) at the token endpoint. With DPoP enabled it
+    /// presents a proof (RFC 9449 §5) and, when the server answers `use_dpop_nonce` with a
+    /// `DPoP-Nonce` header, retries ONCE with a new proof that carries the nonce (§8). A proof that
+    /// cannot be built fails the exchange; it is never sent without one. `dpopProofSent` tells the
+    /// caller to observe the answer's `token_type` as a bound or downgraded session.
+    func exchangeAuthorizationCode(
+        url: URL,
+        pairs: [(String, String)]
+    ) async throws -> (response: APITokenResponse, dpopProofSent: Bool) {
+        guard let dpopSession else {
+            return (try await httpClient.postForm(url: url, pairs: pairs, as: APITokenResponse.self), false)
+        }
+        func send(nonce: String?) async throws -> (Data, HTTPURLResponse) {
+            let proof: String
+            do {
+                try await rotateDpopKeyIfNeeded()
+                proof = try await dpopSession.resolveProof(htm: "POST", target: url.absoluteString, nonce: nonce)
+                guard !proof.isEmpty else { throw DpopProverError("empty proof") }
+            } catch {
+                throw SdkError(
+                    code: .codeExchangeFailed,
+                    reason: .dpopProverUnavailable,
+                    errorMessage: "code_exchange_dpop_proof_unavailable"
+                )
+            }
+            return try await httpClient.sendForm(url: url, pairs: pairs, extraHeaders: ["DPoP": proof])
+        }
+        var (data, http) = try await send(nonce: nil)
+        var answer = DpopRefreshHTTPResult.from(statusCode: http.statusCode, body: data, headers: http)
+        if !(200..<300).contains(http.statusCode), answer.useDpopNonceChallenge,
+            let nonce = answer.dpopNonce, !nonce.isEmpty
+        {
+            (data, http) = try await send(nonce: nonce)
+            answer = DpopRefreshHTTPResult.from(statusCode: http.statusCode, body: data, headers: http)
+        }
+        if !(200..<300).contains(http.statusCode), answer.useDpopNonceChallenge || answer.dpopProofRejected {
+            throw SdkError(
+                code: .codeExchangeFailed,
+                reason: .invalidDpopProof,
+                errorMessage: answer.useDpopNonceChallenge ? "use_dpop_nonce" : "invalid_dpop_proof"
+            )
+        }
+        let response = try await httpClient.decode(data, status: http.statusCode, as: APITokenResponse.self)
+        return (response, true)
     }
 
     /// Observe a token-response `token_type` to update DPoP bound-truth.
@@ -461,15 +558,34 @@ public actor RakomiAuthController {
         eventBroadcaster.yield(event)
     }
 
+    /// `true` while a session is signed in (`.authenticated`).
+    func hasSignedInState() -> Bool {
+        if case .authenticated = current { return true }
+        return false
+    }
+
+    /// A failed sign-in: a session that is signed in stays as it was and the
+    /// failure is reported as `.signInFailed` on `events`; without one the
+    /// state is the error.
+    func reportSignInFailure(_ error: SdkError) {
+        if hasSignedInState() {
+            eventBroadcaster.yield(.signInFailed(error))
+        } else {
+            emit(.error(error))
+        }
+    }
+
     // MARK: - Sign-in primitives
 
     public func signInPassword(email: String, password: String) async {
         emit(.loading)
         do {
             let body: [String: Any] = ["email": email, "password": password]
+            let dpopHeaders = try await dpopSignInHeaders(path: "/v1/auth/login")
             let resp = try await httpClient.post(
                 path: "/v1/auth/login",
                 body: body,
+                extraHeaders: dpopHeaders,
                 as: APITokenResponse.self
             )
             // The tenant wants a second factor: no tokens in this branch, only
@@ -492,7 +608,12 @@ public actor RakomiAuthController {
             // `authenticated` and `mfa_setup_required` both carry a session —
             // the second one additionally asks the app to enrol a factor before
             // a deadline, which is the app's business, not the SDK's.
-            try await completeSignIn(from: resp, fallbackReason: .signInFailed, oauthClientId: nil)
+            try await completeSignIn(
+                from: resp,
+                fallbackReason: .signInFailed,
+                oauthClientId: nil,
+                dpopProofSent: dpopHeaders != nil
+            )
         } catch let err as SdkError {
             emit(.error(err))
         } catch {
@@ -606,13 +727,91 @@ public actor RakomiAuthController {
     /// access token's `sub`)
     /// and kept only as the `id_token_hint` of RP-initiated logout; it is
     /// ignored without `oauthClientId`. When either token fails verification
-    /// the refresh token is revoked (best effort) and nothing is stored.
+    /// the refresh and access tokens are revoked (RFC 7009, best effort) and
+    /// nothing is stored.
+    ///
+    /// `maxAge` is the `max_age` the authorization request carried (OpenID
+    /// Connect Core §3.1.2.1, §3.1.3.7): the ID token is then required and its
+    /// `auth_time` must be within `maxAge` (5 minutes for `0`, the window the
+    /// server applies to it) plus one minute and not more than one minute in
+    /// the future, else `signInFailed` (`id_token_missing`,
+    /// `id_token_auth_time_missing`, `id_token_auth_time_too_old`,
+    /// `id_token_auth_time_future`) and the issued tokens are revoked.
+    ///
+    /// `nonce` is the `nonce` the authorization request carried (OpenID Connect
+    /// Core §3.1.2.1). The ID token is then required (`id_token_missing`) and
+    /// its `nonce` claim must equal it (§3.1.3.7 step 11), compared in constant
+    /// time; an absent or different claim is refused with
+    /// `id_token_nonce_mismatch` and the issued tokens are revoked.
+    ///
+    /// `tokenType` is the `token_type` of the token response and `dpopProofSent` whether the
+    /// request that got it presented a DPoP proof (see `observeDpopTokenType`). A bound session
+    /// stores its key and `jkt` with the refresh token; one that does not, deletes any stored.
     public func completeSignIn(
         accessToken: String,
         refreshToken: String?,
         expiresIn: TimeInterval,
         oauthClientId: String?,
-        idToken: String? = nil
+        idToken: String? = nil,
+        maxAge: Int? = nil,
+        nonce: String? = nil,
+        tokenType: String? = nil,
+        dpopProofSent: Bool = false
+    ) async throws {
+        let before = await dpopSession?.boundState()
+        // The server's `token_type` is the only truth about whether this session is DPoP-bound; it is
+        // observed before anything else, since ending an unusable bound session needs it.
+        await observeDpopTokenType(tokenType, attachedProof: dpopProofSent)
+        try await completeObservedSignIn(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            expiresIn: expiresIn,
+            oauthClientId: oauthClientId,
+            idToken: idToken,
+            maxAge: maxAge,
+            nonce: nonce,
+            before: before
+        )
+    }
+
+    /// Completes a sign-in whose `token_type` is observed. `before` is the bound state from before
+    /// that: when the sign-in is refused, it is put back (after the refused tokens are ended, which
+    /// needs the observed state), so a refused sign-in never changes the binding of the session that
+    /// is still live.
+    private func completeObservedSignIn(
+        accessToken: String,
+        refreshToken: String?,
+        expiresIn: TimeInterval,
+        oauthClientId: String?,
+        idToken: String?,
+        maxAge: Int?,
+        nonce: String?,
+        before: DpopSession.BoundState?
+    ) async throws {
+        do {
+            try await acceptSignIn(
+                accessToken: accessToken,
+                refreshToken: refreshToken,
+                expiresIn: expiresIn,
+                oauthClientId: oauthClientId,
+                idToken: idToken,
+                maxAge: maxAge,
+                nonce: nonce
+            )
+        } catch {
+            if let before { await dpopSession?.restoreBoundState(before) }
+            throw error
+        }
+    }
+
+    private func acceptSignIn(
+        accessToken: String,
+        refreshToken: String?,
+        expiresIn: TimeInterval,
+        oauthClientId: String?,
+        idToken: String?,
+        maxAge: Int?,
+        nonce: String?
     ) async throws {
         // The session this sign-in may replace. It is replaced (the epoch raised) only once the
         // tokens verified: a sign-in that fails leaves the live session, and a refresh of it in
@@ -632,18 +831,40 @@ public actor RakomiAuthController {
         do {
             let access = try await verify(token: accessToken, audience: configuration.audience)
             user = access.user
+            if maxAge != nil, idToken == nil || oauthClientId == nil {
+                throw SdkError(code: .signInFailed, reason: .unknown, errorMessage: "id_token_missing")
+            }
+            if nonce != nil, idToken == nil || oauthClientId == nil {
+                throw SdkError(code: .codeExchangeFailed, reason: .oauthStateMismatch, errorMessage: "id_token_missing")
+            }
             if let idToken, let oauthClientId {
-                try await verifyIdToken(idToken, clientId: oauthClientId, accessTokenSubject: access.payload.sub)
+                try await verifyIdToken(
+                    idToken,
+                    clientId: oauthClientId,
+                    accessTokenSubject: access.payload.sub,
+                    maxAge: maxAge,
+                    nonce: nonce
+                )
                 keptIdToken = idToken
             }
         } catch {
+            // Signing keys that cannot be fetched refuse nothing: a network
+            // failure, so nothing the server issued is ended.
+            if let sdk = error as? SdkError, sdk.code == .networkError { throw error }
             // The server has issued a session the SDK will not keep; left
             // alone it would stay valid server-side until it expires. A
             // first-party one is logged out with its access token, without waiting.
-            if let refreshToken, let oauthClientId {
-                await revokeRefreshToken(refreshToken, clientId: oauthClientId)
-            } else if oauthClientId == nil {
-                Task { _ = await self.logoutFirstParty(accessToken: accessToken) }
+            if oauthClientId != nil {
+                // Revoked before the refusal is reported: the refresh token and the access token.
+                await endUnusedTokens(
+                    accessToken: accessToken,
+                    refreshToken: refreshToken,
+                    oauthClientId: oauthClientId,
+                    alsoRevokeAccessToken: true
+                )
+            } else {
+                // Awaited: the binding put back after the refusal must not race this logout's proof.
+                _ = await logoutFirstParty(accessToken: accessToken)
             }
             throw error
         }
@@ -667,7 +888,14 @@ public actor RakomiAuthController {
         // A Retry-After hold of the previous session's refresh does not apply to this session.
         refreshNotBefore = nil
         refreshHeldError = nil
-        await persistCredential(refreshToken: refreshToken, oauthClientId: oauthClientId, idToken: keptIdToken)
+        // The binding is stored BEFORE the refresh token: a stored refresh token of a bound session
+        // always has its key and `jkt` beside it. When they cannot be stored the refresh token is not.
+        let bindingStored = await persistDpopBinding()
+        await persistCredential(
+            refreshToken: bindingStored ? refreshToken : nil,
+            oauthClientId: oauthClientId,
+            idToken: keptIdToken
+        )
         guard epoch == sessionEpoch else {
             // A sign-out ran during the writes: it read these tokens or the old ones; these go either way.
             let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
@@ -677,6 +905,7 @@ public actor RakomiAuthController {
                 await adapter.storageDelete(key: refreshKey)
                 await adapter.storageDelete(key: StorageKeys.oauthClientId(tenantId: configuration.tenantId))
                 await adapter.storageDelete(key: StorageKeys.idToken(tenantId: configuration.tenantId))
+                await deleteDpopBinding()
             }
             await endSignInEndedMeanwhile(
                 accessToken: accessToken,
@@ -688,6 +917,43 @@ public actor RakomiAuthController {
         emit(.authenticated(user, session))
         eventBroadcaster.yield(.signedIn(user))
         eventBroadcaster.yield(.tokenRefreshed)
+    }
+
+    /// Store the bound state of the session being signed in: its key (when the prover can export
+    /// one) and `jkt`. A session that is not bound deletes whatever an earlier one stored. `false`
+    /// when a bound session's `jkt` could not be stored: the caller then keeps no refresh token,
+    /// since a refresh token without its binding would be refreshed without a proof.
+    private func persistDpopBinding() async -> Bool {
+        let tenantId = configuration.tenantId
+        guard let dpopSession, await dpopSession.isBound else {
+            await deleteDpopBinding()
+            return true
+        }
+        let keyKey = StorageKeys.dpopKey(tenantId: tenantId)
+        if let exported = try? await dpopSession.exportedKey() {
+            // A key that cannot be stored is reported at the next launch as a lost key (the stored
+            // `jkt` has no key to match): the session ends there, it is never refreshed unbound.
+            if case .failed(let err) = await adapter.storageWrite(key: keyKey, value: exported) { emit(.error(err)) }
+        } else {
+            await adapter.storageDelete(key: keyKey)
+        }
+        guard let jkt = await dpopSession.boundJkt else {
+            emit(.error(SdkError(code: .storageError, reason: .unknown, errorMessage: "dpop_jkt_unavailable")))
+            return false
+        }
+        let jktKey = StorageKeys.dpopBoundJkt(tenantId: tenantId)
+        if case .failed(let err) = await adapter.storageWrite(key: jktKey, value: jkt) {
+            emit(.error(err))
+            return false
+        }
+        return true
+    }
+
+    /// Delete the stored DPoP key and bound `jkt`.
+    private func deleteDpopBinding() async {
+        let tenantId = configuration.tenantId
+        await adapter.storageDelete(key: StorageKeys.dpopKey(tenantId: tenantId))
+        await adapter.storageDelete(key: StorageKeys.dpopBoundJkt(tenantId: tenantId))
     }
 
     /// Store the refresh token, the client marker and the ID token of a new
@@ -729,10 +995,34 @@ public actor RakomiAuthController {
 
     /// End the tokens of a sign-in whose session ended (a sign-out) before it was published.
     private func endSignInEndedMeanwhile(accessToken: String, refreshToken: String?, oauthClientId: String?) async {
+        await endUnusedTokens(accessToken: accessToken, refreshToken: refreshToken, oauthClientId: oauthClientId)
+    }
+
+    /// End tokens the server issued that this sign-in will not keep: left alone they stay valid
+    /// until they expire. An OAuth client session revokes its refresh token, or its access token
+    /// when no refresh token was issued (RFC 7009); with `alsoRevokeAccessToken` (a sign-in refused
+    /// for its tokens) the access token is revoked after the refresh token too, each with its
+    /// `token_type_hint`. A first-party session is logged out with its access token. An empty
+    /// token counts as none.
+    func endUnusedTokens(
+        accessToken: String?,
+        refreshToken: String?,
+        oauthClientId: String?,
+        alsoRevokeAccessToken: Bool = false
+    ) async {
+        let access = accessToken.flatMap { $0.isEmpty ? nil : $0 }
+        let refresh = refreshToken.flatMap { $0.isEmpty ? nil : $0 }
         if let oauthClientId {
-            if let refreshToken { _ = await revokeRefreshToken(refreshToken, clientId: oauthClientId) }
-        } else {
-            _ = await logoutFirstParty(accessToken: accessToken)
+            if let refresh {
+                _ = await revokeRefreshToken(refresh, clientId: oauthClientId)
+                if alsoRevokeAccessToken, let access {
+                    _ = await revokeRefreshToken(access, clientId: oauthClientId, tokenTypeHint: "access_token")
+                }
+            } else if let access {
+                _ = await revokeRefreshToken(access, clientId: oauthClientId, tokenTypeHint: "access_token")
+            }
+        } else if let access {
+            _ = await logoutFirstParty(accessToken: access)
         }
     }
 
@@ -746,28 +1036,43 @@ public actor RakomiAuthController {
     func completeSignIn(
         from response: APITokenResponse,
         fallbackReason: SdkErrorCode,
-        oauthClientId: String?
+        oauthClientId: String?,
+        maxAge: Int? = nil,
+        nonce: String? = nil,
+        dpopProofSent: Bool = false
     ) async throws {
+        let before = await dpopSession?.boundState()
+        // Before an unreadable answer is ended: a bound token logs out with a proof.
+        await observeDpopTokenType(response.tokenType, attachedProof: dpopProofSent)
         guard let accessToken = response.accessToken, let expiresIn = response.expiresIn else {
-            // A client session's refresh token is ended (a first-party one cannot be ended without
-            // an access token; with one, it is logged out).
-            if let oauthClientId, let refreshToken = response.refreshToken, !refreshToken.isEmpty {
-                Task { _ = await self.revokeRefreshToken(refreshToken, clientId: oauthClientId) }
-            } else if oauthClientId == nil, let accessToken = response.accessToken {
-                Task { _ = await self.logoutFirstParty(accessToken: accessToken) }
-            }
+            // Nothing of an unreadable answer is kept: a client session revokes every token it
+            // carries (the refresh and the access token); a first-party one is logged out with its
+            // access token (it cannot be ended without one).
+            let access = response.accessToken.flatMap { $0.isEmpty ? nil : $0 }
+            let refresh = response.refreshToken.flatMap { $0.isEmpty ? nil : $0 }
+            await endUnusedTokens(
+                accessToken: access,
+                refreshToken: refresh,
+                oauthClientId: oauthClientId,
+                alsoRevokeAccessToken: true
+            )
+            // Ended with the observed binding; the refused answer leaves the live session's as it was.
+            if let before { await dpopSession?.restoreBoundState(before) }
             throw SdkError(
                 code: fallbackReason,
                 reason: .invalidCredentials,
                 errorMessage: "token_response_incomplete"
             )
         }
-        try await completeSignIn(
+        try await completeObservedSignIn(
             accessToken: accessToken,
             refreshToken: response.refreshToken,
             expiresIn: TimeInterval(expiresIn),
             oauthClientId: oauthClientId,
-            idToken: response.idToken
+            idToken: response.idToken,
+            maxAge: maxAge,
+            nonce: nonce,
+            before: before
         )
     }
 
@@ -857,6 +1162,20 @@ public actor RakomiAuthController {
             )
         }
 
+        // A stored session bound to a key the SDK no longer has cannot be refreshed: the server
+        // wants a proof from that key, and a proof-less refresh would only burn the token. It ends.
+        // One bound while the app has not enabled DPoP ends the same way.
+        if let dpopSession {
+            if await dpopSession.bindingLost {
+                await clearSessionIfCurrent(epoch: epoch, reason: .dpopKeyLost)
+                throw SdkError(code: .refreshFailed, reason: .dpopKeyLost, errorMessage: "dpop_key_lost")
+            }
+        } else if await adapter.storageHas(key: StorageKeys.dpopBoundJkt(tenantId: configuration.tenantId)) {
+            // Bound, and the app gave the SDK no key: the same end as a lost key, nothing is sent.
+            await clearSessionIfCurrent(epoch: epoch, reason: .dpopKeyLost)
+            throw SdkError(code: .refreshFailed, reason: .dpopKeyLost, errorMessage: "dpop_not_configured")
+        }
+
         // A session issued to an OAuth client refreshes at the token endpoint with
         // its client_id; every other session at /v1/auth/refresh.
         let endpoint = try await refreshEndpoint()
@@ -882,13 +1201,30 @@ public actor RakomiAuthController {
         // failure keeps it (and the stored credential) and is retried with
         // backoff — unless the server sent `Retry-After`, which ends this round
         // at once and holds further attempts back until it elapses.
-        for attempt in 0...refreshBackoff.count {
+        //
+        // THE ONE RULE for a refresh whose answer may have been lost (see `RefreshFailure`): a request
+        // that never left is retried later with the same token; a request sent without a usable
+        // answer (transport failure after send, a 5xx other than 503 and 521-523) is retried ONCE,
+        // at once, inside the server's lost-response window, and never again.
+        let startedAt = adapter.now()
+        var lostRetried = false
+        // One extra round beyond the backoff schedule, for the immediate retry of a lost answer.
+        for attempt in 0...(refreshBackoff.count + 1) {
             // Never a (re)try after the session ended: the token may be the one a sign-out ends.
             try markRefreshSent(epoch: epoch)
             let http: DpopRefreshHTTPResult
             do {
                 http = try await dpopTransport.sendRefresh(refreshToken: token, endpoint: endpoint, dpopProof: nil)
             } catch {
+                if lostRetried || !RefreshFailure.isRequestNeverSent(error) {
+                    // Sent, answer lost.
+                    if !lostRetried, retryOnceAllowed(startedAt: startedAt, epoch: epoch) {
+                        lostRetried = true
+                        continue
+                    }
+                    throw await endAtAccessExpiry(epoch: epoch)
+                }
+                // The request never left: the token was not presented, so it is kept and retried later.
                 if attempt < refreshBackoff.count {
                     try await Task.sleep(nanoseconds: UInt64(refreshBackoff[attempt] * 1_000_000_000))
                     continue
@@ -952,6 +1288,17 @@ public actor RakomiAuthController {
                     httpStatus: http.statusCode
                 )
             }
+            // A 5xx after which the server may already have rotated the token: sent, answer lost.
+            if RefreshFailure.isRetryOnceStatus(http.statusCode) {
+                if !lostRetried, retryOnceAllowed(startedAt: startedAt, epoch: epoch) {
+                    lostRetried = true
+                    continue
+                }
+                throw await endAtAccessExpiry(epoch: epoch)
+            }
+            // The retry of a lost answer got an answer that settles nothing (a 503, a 429, a rejection
+            // that does not end the session): the first request's outcome stays unknown.
+            if lostRetried { throw await endAtAccessExpiry(epoch: epoch) }
             if RefreshFailure.isTransientStatus(http.statusCode) {
                 let retryAfter = RefreshFailure.parseRetryAfter(http.retryAfter, now: adapter.now())
                 if retryAfter == nil, attempt < refreshBackoff.count {
@@ -989,13 +1336,35 @@ public actor RakomiAuthController {
     ) async throws -> Session {
         // The 2xx body is kept: one the SDK cannot use may still name the token it rotated to.
         let transport = SuccessBodyRecorder(base: dpopTransport)
-        let outcome = await DpopRefresh.refresh(
+        let startedAt = adapter.now()
+        var outcome = await DpopRefresh.refresh(
             transport: transport,
             refreshToken: token,
             endpoint: endpoint,
             session: session,
             now: adapter.now()
         )
+        // THE ONE RULE for a refresh whose answer may have been lost (see `RefreshFailure`): sent
+        // without a usable answer, the SAME token goes once more, at once, with a fresh proof; the
+        // retry must settle it (a success or a rejection that ends the session) or the outcome stays
+        // unknown and the token is never presented again.
+        if case .failure(let first) = outcome, Self.isLostAnswer(first) {
+            guard retryOnceAllowed(startedAt: startedAt, epoch: epoch) else {
+                throw await endAtAccessExpiry(epoch: epoch)
+            }
+            outcome = await DpopRefresh.refresh(
+                transport: transport,
+                refreshToken: token,
+                endpoint: endpoint,
+                session: session,
+                now: adapter.now()
+            )
+            if case .failure(let second) = outcome, second.reason != .invalidRefreshToken,
+                second.reason != .invalidDpopProof
+            {
+                throw await endAtAccessExpiry(epoch: epoch)
+            }
+        }
         switch outcome {
         case .success(let tokens, _):
             let newSession = Session(
@@ -1058,6 +1427,12 @@ public actor RakomiAuthController {
         if let rotatedRefreshToken {
             _ = await adapter.storageWrite(key: refreshKey, value: rotatedRefreshToken)
         }
+        // The server answered a refresh as Bearer: the session is no longer bound, nor stored as such.
+        if let dpopSession, await !dpopSession.isBound,
+            await adapter.storageHas(key: StorageKeys.dpopBoundJkt(tenantId: configuration.tenantId))
+        {
+            await deleteDpopBinding()
+        }
         let user = try await verifyAndDecodeUser(token: session.accessToken)
         // The write and the verification suspend: a sign-out may have run in
         // between. It read either the old token or this one; this one goes
@@ -1099,6 +1474,45 @@ public actor RakomiAuthController {
         }
     }
 
+    /// A DPoP refresh failure after which the server may already have rotated the token: a transport
+    /// failure that may have reached it, or a 5xx other than 503 and 521-523.
+    private static func isLostAnswer(_ err: SdkError) -> Bool {
+        guard err.reason == .network else { return false }
+        if err.errorMessage == RefreshFailure.answerLostMessage { return true }
+        if let status = err.httpStatus { return RefreshFailure.isRetryOnceStatus(status) }
+        return false
+    }
+
+    /// The one immediate retry of a lost answer: only while the session it was sent for is live and
+    /// the first failure came back inside the server's lost-response window.
+    private func retryOnceAllowed(startedAt: Date, epoch: UInt64) -> Bool {
+        epoch == sessionEpoch && adapter.now().timeIntervalSince(startedAt) <= RefreshFailure.retryOnceDeadline
+    }
+
+    /// A refresh whose outcome is unknown (sent, answer lost, the one retry did not settle it): the
+    /// refresh token is dropped so it is never presented again, the access token serves until it
+    /// expires, then the session ends locally. With no live access token it ends now.
+    private func endAtAccessExpiry(epoch: UInt64) async -> SdkError {
+        let err = SdkError(code: .refreshFailed, reason: .unknown, errorMessage: "refresh_outcome_unknown")
+        guard epoch == sessionEpoch else { return err }
+        if case .authenticated(_, let session) = current, session.expiresAt > adapter.now() {
+            await adapter.storageDelete(key: StorageKeys.refreshToken(tenantId: configuration.tenantId))
+            let remaining = session.expiresAt.timeIntervalSince(adapter.now())
+            staleEndTask?.cancel()
+            staleEndTask = Task { [epoch] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, remaining) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await self.clearSessionIfCurrent(epoch: epoch, reason: .refreshExpired)
+            }
+        } else {
+            await clearSessionIfCurrent(epoch: epoch, reason: .refreshExpired)
+        }
+        return err
+    }
+
+    /// Ends the session when the access token expires after a refresh whose outcome is unknown.
+    private var staleEndTask: Task<Void, Never>?
+
     /// Called right before the stored token is sent: refuses once the session has ended.
     private func markRefreshSent(epoch: UInt64) throws {
         guard epoch == sessionEpoch else { throw Self.sessionEndedDuringRefresh() }
@@ -1120,9 +1534,11 @@ public actor RakomiAuthController {
 
     /// End the tokens of a refresh that outlived its session: the server
     /// issued them, so left alone they would stay valid until they expire. A
-    /// client session revokes the rotated refresh token (RFC 7009); a
-    /// first-party session logs out with the new access token. The outcome is
-    /// kept for the sign-out that ended the session (`lateRefreshEnd`).
+    /// client session revokes the rotated refresh token, then the new access
+    /// token (RFC 7009); a first-party session logs out with the new access
+    /// token. The outcome is the refresh token's, or the access token's once
+    /// the refresh token ended; it is kept for the sign-out that ended the
+    /// session (`lateRefreshEnd`).
     private func discardRefreshedTokens(
         _ session: Session,
         rotatedRefreshToken: String?,
@@ -1132,12 +1548,25 @@ public actor RakomiAuthController {
         let end: SignOutResult.ServerSession
         switch endpoint {
         case .tokenEndpoint(_, let clientId):
-            if let rotatedRefreshToken {
-                end = await revokeRefreshToken(rotatedRefreshToken, clientId: clientId)
-            } else {
-                // Not rotated: the token the sign-out revokes is still the live one.
-                end = .ended
-            }
+            // Not rotated: the refresh token the sign-out revokes is still the live one.
+            let refreshEnd: SignOutResult.ServerSession =
+                if let rotatedRefreshToken {
+                    await revokeRefreshToken(rotatedRefreshToken, clientId: clientId)
+                } else {
+                    .ended
+                }
+            // An empty access token has nothing to revoke (an empty revoke would turn a confirmed end into not_confirmed).
+            let accessEnd: SignOutResult.ServerSession =
+                if session.accessToken.isEmpty {
+                    .ended
+                } else {
+                    await revokeRefreshToken(
+                        session.accessToken,
+                        clientId: clientId,
+                        tokenTypeHint: "access_token"
+                    )
+                }
+            end = refreshEnd == .ended ? accessEnd : refreshEnd
         case .firstParty:
             end = await logoutFirstParty(accessToken: session.accessToken)
         }
@@ -1225,6 +1654,72 @@ public actor RakomiAuthController {
         let skew = Int(serverDate.timeIntervalSince(adapter.now()) * 1000)
         if abs(skew) <= Int(maxAcceptableClockSkew * 1000) {
             clockSkewMs = skew
+        }
+    }
+
+    // MARK: - Authenticated API calls
+
+    /// A request to a first-party `/v1` endpoint made as the signed-in user: the session's access token,
+    /// refreshed when stale (`getToken()`), as `Authorization: Bearer`; for a DPoP-bound session as
+    /// `Authorization: DPoP` with a fresh proof that carries the token's hash (RFC 9449 §4.2).
+    /// `path` is already percent-encoded. A non-2xx answer throws the mapped `SdkError` (with
+    /// `httpStatus` and `apiCode`); a request is never retried here, since some of them are single-use.
+    func authorizedRequest(
+        method: String,
+        path: String,
+        query: [(String, String)] = [],
+        body: [String: Any]? = nil
+    ) async throws -> Data {
+        let token = try await getToken()
+        try Self.requireAccessToken(token)
+        var bearer: String? = token
+        var headers: [String: String]?
+        if let dpopSession, await dpopSession.isBound {
+            let proof: String
+            do {
+                proof = try await dpopSession.resolveProof(htm: method, target: path, accessToken: token)
+            } catch {
+                throw SdkError(
+                    code: .invalidConfig,
+                    reason: .dpopProverUnavailable,
+                    errorMessage: "api_dpop_proof_unavailable"
+                )
+            }
+            bearer = nil
+            headers = ["Authorization": "DPoP \(token)", "DPoP": proof]
+        }
+        let (data, http) = try await httpClient.send(
+            method: method,
+            path: path,
+            body: body,
+            bearer: bearer,
+            extraHeaders: headers,
+            query: query,
+            pathIsEncoded: true
+        )
+        if (200..<300).contains(http.statusCode) { return data }
+        // RFC 9449 §7.1: a refused proof is a 401 with a `DPoP` challenge, not a bad credential.
+        if http.statusCode == 401, headers != nil,
+            (http.value(forHTTPHeaderField: "WWW-Authenticate") ?? "").lowercased().hasPrefix("dpop")
+        {
+            throw SdkError(
+                code: .signInFailed,
+                reason: .invalidDpopProof,
+                errorMessage: "invalid_dpop_proof",
+                httpStatus: 401
+            )
+        }
+        throw HTTPClient.mapErrorStatus(
+            status: http.statusCode,
+            data: data,
+            retryAfter: http.value(forHTTPHeaderField: "Retry-After")
+        )
+    }
+
+    /// A blank access token never leaves the device: the call fails locally, before any request.
+    static func requireAccessToken(_ token: String) throws {
+        if token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw SdkError(code: .signInFailed, reason: .sessionExpired, errorMessage: "no_session")
         }
     }
 
@@ -1495,7 +1990,11 @@ public actor RakomiAuthController {
                 // A fresh proof per attempt: a proof's `jti` is single-use.
                 let proof: String
                 do {
-                    proof = try await dpopSession.resolveProof(htm: "POST", target: "/v1/auth/logout")
+                    proof = try await dpopSession.resolveProof(
+                        htm: "POST",
+                        target: "/v1/auth/logout",
+                        accessToken: accessToken
+                    )
                 } catch {
                     throw SdkError(
                         code: .invalidConfig,
@@ -1567,12 +2066,18 @@ public actor RakomiAuthController {
     /// (different tenants) are unaffected.
     private func clearSession(reason: SdkErrorReason?) async {
         sessionEpoch &+= 1
+        staleEndTask?.cancel()
+        staleEndTask = nil
         beginLocalEnd()
         defer { endLocalEnd() }
         let refreshKey = StorageKeys.refreshToken(tenantId: configuration.tenantId)
         await adapter.storageDelete(key: refreshKey)
         await adapter.storageDelete(key: StorageKeys.oauthClientId(tenantId: configuration.tenantId))
         await adapter.storageDelete(key: StorageKeys.idToken(tenantId: configuration.tenantId))
+        // The session's DPoP key and bound state end with it.
+        await deleteDpopBinding()
+        await dpopSession?.clearLostBinding()
+        dpopKeyNeedsRotation = true
         await jwksCache.invalidate()
         emit(.signedOut)
         eventBroadcaster.yield(.signedOut(reason: reason))
@@ -1593,12 +2098,25 @@ public actor RakomiAuthController {
     // MARK: - JWT verify + user decode
 
     /// OpenID Connect Core §3.1.3.7 checks of the code exchange's ID token,
-    /// beyond signature, `iss`, `aud` and `exp`. `nonce` is not checked: the SDK sends
-    /// none (PKCE binds the code to this flow).
-    private func verifyIdToken(_ idToken: String, clientId: String, accessTokenSubject: String?) async throws {
-        let payload = try await verify(token: idToken, audience: clientId).payload
+    /// beyond signature, `iss`, `aud` and `exp`. With `nonce` (the one the
+    /// authorization request sent), the `nonce` claim must equal it (step 11),
+    /// compared in constant time. With `maxAge`, `auth_time` is required and
+    /// must be within it (§3.1.2.1).
+    private func verifyIdToken(
+        _ idToken: String,
+        clientId: String,
+        accessTokenSubject: String?,
+        maxAge: Int? = nil,
+        nonce: String? = nil
+    ) async throws {
+        let payload = try await verify(token: idToken, audience: clientId, requireAccessTokenTyp: false).payload
         func refuse(_ message: String) -> SdkError {
             SdkError(code: .codeExchangeFailed, reason: .oauthStateMismatch, errorMessage: message)
+        }
+        if let nonce {
+            guard case .string(let claimed) = payload.raw["nonce"], constantTimeEquals(claimed, nonce) else {
+                throw refuse("id_token_nonce_mismatch")
+            }
         }
         // `azp` names this client when `aud` names more than one party, and
         // whenever it is present.
@@ -1610,6 +2128,30 @@ public actor RakomiAuthController {
         guard let sub = payload.sub, !sub.isEmpty, sub == accessTokenSubject else {
             throw refuse("id_token_sub_mismatch")
         }
+        if let maxAge {
+            // Compared as Double against bounds computed from now: no integer
+            // conversion or subtraction that an extreme auth_time could trap.
+            func refuseAuthTime(_ message: String) -> SdkError {
+                SdkError(code: .signInFailed, reason: .unknown, errorMessage: message)
+            }
+            let authTime: Double
+            switch payload.raw["auth_time"] {
+            case .int(let value): authTime = Double(value)
+            case .double(let value) where value.isFinite: authTime = value
+            default: throw refuseAuthTime("id_token_auth_time_missing")
+            }
+            // In whole seconds, as every Rakomi SDK reads the current time for
+            // this check.
+            let now = adapter.now().addingTimeInterval(TimeInterval(clockSkewMs) / 1000)
+                .timeIntervalSince1970.rounded(.down)
+            let bound = maxAge == 0 ? maxAgeZeroWindowSeconds : Double(maxAge)
+            if authTime > now + authTimeClockToleranceSeconds {
+                throw refuseAuthTime("id_token_auth_time_future")
+            }
+            if authTime < now - bound - authTimeClockToleranceSeconds {
+                throw refuseAuthTime("id_token_auth_time_too_old")
+            }
+        }
     }
 
     /// RFC 7009 revocation of a refresh token at the `revocation_endpoint` of
@@ -1617,7 +2159,11 @@ public actor RakomiAuthController {
     /// document that publishes no revocation endpoint is reported, never
     /// replaced by a guessed URL.
     @discardableResult
-    private func revokeRefreshToken(_ token: String, clientId: String) async -> SignOutResult.ServerSession {
+    private func revokeRefreshToken(
+        _ token: String,
+        clientId: String,
+        tokenTypeHint: String = "refresh_token"
+    ) async -> SignOutResult.ServerSession {
         await endServerSessionWithRetry { [self] in
             let metadata: AuthorizationServerMetadata
             do {
@@ -1636,7 +2182,7 @@ public actor RakomiAuthController {
             }
             return try await httpClient.sendForm(
                 url: revocationEndpoint,
-                fields: ["token": token, "token_type_hint": "refresh_token", "client_id": clientId]
+                fields: ["token": token, "token_type_hint": tokenTypeHint, "client_id": clientId]
             ).1
         }
     }
@@ -1647,8 +2193,13 @@ public actor RakomiAuthController {
 
     /// Verify `token` against the configured issuer's keys, `iss` (exact),
     /// `aud` (required, containing `audience`) and `exp` (required). No
-    /// expected audience means nothing verifies.
-    private func verify(token: String, audience: String?) async throws -> VerifiedJWT {
+    /// expected audience means nothing verifies. `requireAccessTokenTyp`: the
+    /// token must be typed `at+jwt` (RFC 9068 §4); `false` only for the ID token.
+    private func verify(
+        token: String,
+        audience: String?,
+        requireAccessTokenTyp: Bool = true
+    ) async throws -> VerifiedJWT {
         guard let audience else {
             throw SdkError(
                 code: .codeExchangeFailed,
@@ -1665,6 +2216,7 @@ public actor RakomiAuthController {
                 jwks: jwks,
                 expectedIssuer: configuration.issuer,
                 expectedAudience: audience,
+                requireAccessTokenTyp: requireAccessTokenTyp,
                 now: now
             )
         } catch let err as SdkError where err.errorMessage == "jwks_kid_miss" {
@@ -1675,6 +2227,7 @@ public actor RakomiAuthController {
                 jwks: fresh,
                 expectedIssuer: configuration.issuer,
                 expectedAudience: audience,
+                requireAccessTokenTyp: requireAccessTokenTyp,
                 now: now
             )
         }

@@ -183,8 +183,8 @@ final class NativeRedirectGuardTests: XCTestCase {
             XCTAssertEqual(error.redactedMessage, "callback_redirect_mismatch")
             XCTAssertEqual(error.reason, .oauthRedirectMismatch)
         }
-        // The flow's state was not consumed by the refused callback.
+        // The refused callback spends the flow: its state and PKCE verifier cannot be used again.
         let stored = await controller.oauthStore.consume(oneTimeId: flow.oneTimeId)
-        XCTAssertNotNil(stored)
+        XCTAssertNil(stored)
     }
 }

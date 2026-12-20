@@ -111,7 +111,12 @@ final class DpopProverTests: XCTestCase {
 
     func testBoundProofHasCanonicalStructureAndPinnedAlg() async throws {
         let prover = try makeProver()
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let d = try decodeProof(jwt)
 
         // Header: typ + pinned alg + public-only jwk.
@@ -136,7 +141,12 @@ final class DpopProverTests: XCTestCase {
 
     func testPublicOnlyJwkHasNoPrivateKeyMaterial() async throws {
         let prover = try makeProver()
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let d = try decodeProof(jwt)
         let jwk = try XCTUnwrap(d.header["jwk"] as? [String: Any])
         XCTAssertNil(jwk["d"], "jwk MUST be public-only — no private `d` component")
@@ -146,7 +156,12 @@ final class DpopProverTests: XCTestCase {
 
     func testNoAthClaimOnRefreshProof() async throws {
         let prover = try makeProver()
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let d = try decodeProof(jwt)
         XCTAssertNil(d.payload["ath"], "refresh proof MUST NOT carry `ath` (no access token at the refresh endpoint)")
     }
@@ -154,13 +169,19 @@ final class DpopProverTests: XCTestCase {
     func testNoPIIExactClaimSetPin() async throws {
         let prover = try makeProver()
         // Without nonce: exactly {htm, htu, iat, jti}.
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         XCTAssertEqual(Set(try decodeProof(jwt).payload.keys), Set(["htm", "htu", "iat", "jti"]))
         // With nonce: exactly {htm, htu, iat, jti, nonce}.
         let jwt2 = try await prover.createProof(
             htm: "POST",
             htu: "https://api.rakomi.com/v1/auth/refresh",
-            nonce: "n-123"
+            nonce: "n-123",
+            ath: nil
         )
         let p2 = try decodeProof(jwt2).payload
         XCTAssertEqual(Set(p2.keys), Set(["htm", "htu", "iat", "jti", "nonce"]))
@@ -169,7 +190,12 @@ final class DpopProverTests: XCTestCase {
 
     func testSignatureVerifiesWithEmbeddedPublicKey() async throws {
         let prover = try makeProver()
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let d = try decodeProof(jwt)
         let jwk = try XCTUnwrap(d.header["jwk"] as? [String: Any])
         let x = try XCTUnwrap(base64URLDecode(try XCTUnwrap(jwk["x"] as? String)))
@@ -190,8 +216,18 @@ final class DpopProverTests: XCTestCase {
 
     func testTwoProofsHaveDistinctJti() async throws {
         let prover = try makeProver()
-        let a = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
-        let b = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let a = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
+        let b = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let ja = try decodeProof(a).payload["jti"] as? String
         let jb = try decodeProof(b).payload["jti"] as? String
         XCTAssertNotNil(ja)
@@ -208,13 +244,47 @@ final class DpopProverTests: XCTestCase {
         XCTAssertEqual(jkt1, jkt2, "jkt MUST be stable for the prover's life")
 
         // Independently recompute RFC 7638 thumbprint from the proof's jwk.
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let jwk = try XCTUnwrap(try decodeProof(jwt).header["jwk"] as? [String: Any])
         let x = try XCTUnwrap(jwk["x"] as? String)
         let y = try XCTUnwrap(jwk["y"] as? String)
         let canonical = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"\(x)\",\"y\":\"\(y)\"}"
-        let expected = base64URLEncode(PKCE.sha256(Data(canonical.utf8)))
+        let expected = base64URLEncode(Data(SHA256.hash(data: Data(canonical.utf8))))
         XCTAssertEqual(jkt1, expected, "jktHint MUST equal the RFC 7638 thumbprint of the jwk")
+    }
+
+    /// A fixed private key (the 32 bytes 0x01...0x20) and the thumbprint computed outside the SDK
+    /// (Python `cryptography` + `hashlib`) from its public key's RFC 7638 canonical JWK.
+    func testJktOfAFixedKeyMatchesAnIndependentlyComputedVector() async throws {
+        let prover = try CryptoKitDpopProver(restoring: "heap:AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=")
+        let jkt = try await prover.jktHint()
+        XCTAssertEqual(jkt, "6UoWwDCkLjV0J-pQG8c0THxbVhBcpR0AZDift1Yl5DM")
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.example.test/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
+        let jwk = try XCTUnwrap(try decodeProof(jwt).header["jwk"] as? [String: Any])
+        XCTAssertEqual(jwk["x"] as? String, "UVw9brnjlrkE0_7Kf1T9zQzB6Ze_N13KUVrQpsO0A18")
+        XCTAssertEqual(jwk["y"] as? String, "RTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q")
+    }
+
+    /// `ath` (RFC 9449 §4.2) of a literal access token against its base64url(SHA-256) computed
+    /// outside the SDK (`printf %s <token> | openssl dgst -sha256 -binary`, base64url, no padding).
+    func testAthOfALiteralAccessTokenMatchesAnIndependentlyComputedVector() async throws {
+        let session = DpopSession(prover: try makeProver(), baseURL: "https://api.example.test")
+        let proof = try await session.resolveProof(
+            htm: "GET",
+            target: "/v1/me",
+            accessToken: "eyJ.fixed.token-for-ath-vector"
+        )
+        XCTAssertEqual(try decodeProof(proof).payload["ath"] as? String, "7A70vYTLoC8mDdpjCxfGhw7Z8MDnNI459Zob8lTpeEY")
     }
 
     func testTwoProversHaveDistinctJkt() async throws {
@@ -474,7 +544,12 @@ final class DpopProverTests: XCTestCase {
         let prover = try CryptoKitDpopProver(preferSecureEnclave: true)
         XCTAssertTrue(prover.isSecureEnclaveBacked, "SE-backed prover when the Enclave is available")
         // Still produces a verifiable proof.
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         let d = try decodeProof(jwt)
         XCTAssertEqual(d.header["alg"] as? String, "ES256")
         #else
@@ -485,7 +560,12 @@ final class DpopProverTests: XCTestCase {
     func testInHeapResidualProducesValidProofHeadless() async throws {
         let prover = try CryptoKitDpopProver(preferSecureEnclave: false)
         XCTAssertFalse(prover.isSecureEnclaveBacked)
-        let jwt = try await prover.createProof(htm: "POST", htu: "https://api.rakomi.com/v1/auth/refresh", nonce: nil)
+        let jwt = try await prover.createProof(
+            htm: "POST",
+            htu: "https://api.rakomi.com/v1/auth/refresh",
+            nonce: nil,
+            ath: nil
+        )
         XCTAssertEqual(try decodeProof(jwt).header["alg"] as? String, "ES256")
     }
 }
@@ -493,7 +573,7 @@ final class DpopProverTests: XCTestCase {
 // MARK: - Test prover that always throws (signer unavailable)
 
 private struct ThrowingProver: DpopProver {
-    func createProof(htm: String, htu: String, nonce: String?) async throws -> String {
+    func createProof(htm: String, htu: String, nonce: String?, ath: String?) async throws -> String {
         throw DpopProverError("signer unavailable")
     }
     func jktHint() async throws -> String { "jkt-throwing" }

@@ -99,6 +99,10 @@ public enum SdkErrorReason: String, Sendable, CaseIterable {
     case dpopProverUnavailable
     case invalidDpopProof
     case invalidRefreshToken
+    /// A DPoP-bound session was found at launch but the key it was bound to is gone (a restored
+    /// device, a Secure Enclave key that cannot be loaded): its refresh token cannot be used
+    /// without that key, so the session ended and the user signs in again.
+    case dpopKeyLost
     // Configuration
     /// The configuration cannot perform the requested flow — a required value
     /// was never supplied. Distinct from `invalidCredentials`, which means the
@@ -137,6 +141,7 @@ public enum SdkErrorReason: String, Sendable, CaseIterable {
         case .dpopProverUnavailable: return "dpop_prover_unavailable"
         case .invalidDpopProof: return "invalid_dpop_proof"
         case .invalidRefreshToken: return "invalid_refresh_token"
+        case .dpopKeyLost: return "dpop_key_lost"
         case .notConfigured: return "not_configured"
         case .network: return "network"
         case .unknown: return "unknown"
@@ -159,6 +164,9 @@ public struct SdkError: Error, Sendable, LocalizedError, Equatable {
     /// §10.2.3). Set on a transient refresh failure; the SDK does not attempt
     /// another refresh before it elapses (capped at two minutes).
     public let retryAfter: TimeInterval?
+    /// The `code` the API put in its error body (for example `auth/invitation_expired`), when the
+    /// response carried one. Branch on this and on `httpStatus`, never on `errorMessage`.
+    public let apiCode: String?
 
     public init(
         code: SdkErrorCode = .unknown,
@@ -166,7 +174,8 @@ public struct SdkError: Error, Sendable, LocalizedError, Equatable {
         errorMessage: String? = nil,
         providerError: String? = nil,
         httpStatus: Int? = nil,
-        retryAfter: TimeInterval? = nil
+        retryAfter: TimeInterval? = nil,
+        apiCode: String? = nil
     ) {
         self.code = code
         self.reason = reason
@@ -174,6 +183,7 @@ public struct SdkError: Error, Sendable, LocalizedError, Equatable {
         self.providerError = providerError
         self.httpStatus = httpStatus
         self.retryAfter = retryAfter
+        self.apiCode = apiCode
     }
 
     // MARK: - Redaction
@@ -221,6 +231,7 @@ public struct SdkError: Error, Sendable, LocalizedError, Equatable {
             providerError.map { "provider=\(Self.redact($0))" },
             httpStatus.map { "status=\($0)" },
             retryAfter.map { "retryAfter=\(Int($0))s" },
+            apiCode.map { "apiCode=\(Self.redact($0))" },
         ].compactMap { $0 }
         return "SdkError(\(parts.joined(separator: ", ")))"
     }

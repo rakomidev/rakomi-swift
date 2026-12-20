@@ -58,6 +58,15 @@ public struct AuthorizationServerMetadata: Sendable, Equatable, Decodable {
             + [revocationEndpoint, endSessionEndpoint].compactMap { $0 }
         return endpoints.allSatisfy(RakomiAuthConfiguration.isSecureOrLoopback)
     }
+
+    /// Whether the endpoints that receive credentials, codes or tokens (`token_endpoint`,
+    /// `revocation_endpoint`) are on `origin`, the origin the document was read from. A document served by
+    /// one origin must not send the client secret, a code or a refresh token to another.
+    func credentialEndpointsAreOn(origin: String) -> Bool {
+        [tokenEndpoint, revocationEndpoint].compactMap { $0 }.allSatisfy {
+            IssuerDiscovery.origin(of: $0)?.lowercased() == origin.lowercased()
+        }
+    }
 }
 
 /// Fetches and caches the metadata document for one configuration.
@@ -115,6 +124,13 @@ actor AuthorizationServerMetadataCache {
                 code: .invalidConfig,
                 reason: .notConfigured,
                 errorMessage: "authorization_server_endpoint_insecure"
+            )
+        }
+        guard let origin = IssuerDiscovery.origin(of: url), fetched.credentialEndpointsAreOn(origin: origin) else {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "authorization_server_endpoint_off_origin"
             )
         }
         cached = fetched

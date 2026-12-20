@@ -115,21 +115,25 @@ public struct RakomiAuthConfiguration: Sendable {
     public let resources: [URL]
 
     /// Extra query parameters for every authorization request of the browser
-    /// flow (for example `prompt` or `login_hint`). A parameter the SDK sets
-    /// itself (`reservedAuthorizationParameters`) is refused at construction.
+    /// flow (for example `login_hint` or `ui_locales`). A reserved parameter
+    /// (`reservedAuthorizationParameters`) is refused at construction.
     public let additionalAuthorizationParameters: [String: String]
 
     /// Authorization-request parameters the SDK sets itself or whose effect it
     /// must control, which a caller can never supply or override, compared
-    /// case-insensitively. `resource` is set through `resources`, because it
-    /// decides the token's audience, and `audience` would do the same;
-    /// `request`, `request_uri` and `response_mode` would replace or redirect
-    /// the whole request; `nonce` and `id_token_hint` belong to the ID token,
-    /// which the SDK verifies itself.
+    /// case-insensitively; the same list in every Rakomi SDK. `resource` is
+    /// set through `resources`, because it decides the token's audience, and
+    /// `audience` would do the same; `request`, `request_uri` and
+    /// `response_mode` would replace or redirect the whole request; `nonce`
+    /// and `id_token_hint` belong to the ID token, which the SDK verifies
+    /// itself; `acr_values`, `prompt` and `max_age` go through
+    /// `AuthenticationRequest` only (a `max_age` passed any other way would
+    /// escape the `auth_time` check).
     public static let reservedAuthorizationParameters: Set<String> = [
         "response_type", "client_id", "redirect_uri", "state", "code_challenge",
         "code_challenge_method", "scope", "resource", "provider", "request",
         "request_uri", "response_mode", "audience", "nonce", "id_token_hint",
+        "acr_values", "prompt", "max_age",
     ]
 
     /// Optional Keychain access group for app-extension / app-group sharing.

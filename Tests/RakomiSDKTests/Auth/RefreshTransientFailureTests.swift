@@ -17,11 +17,12 @@ import XCTest
 
 /// Answers refresh POSTs from a script; an exhausted script answers 503.
 private actor ScriptedRefreshTransport: DpopRefreshTransport {
-    private var queue: [DpopRefreshHTTPResult]
+    private var queue: [Result<DpopRefreshHTTPResult, Error>]
     private(set) var presentedTokens: [String] = []
     private(set) var presentedProofs: [String?] = []
 
-    init(_ results: [DpopRefreshHTTPResult]) { self.queue = results }
+    init(_ results: [DpopRefreshHTTPResult]) { self.queue = results.map { .success($0) } }
+    init(steps: [Result<DpopRefreshHTTPResult, Error>]) { self.queue = steps }
 
     func sendRefresh(
         refreshToken: String,
@@ -31,7 +32,7 @@ private actor ScriptedRefreshTransport: DpopRefreshTransport {
         presentedTokens.append(refreshToken)
         presentedProofs.append(dpopProof)
         if queue.isEmpty { return response(503) }
-        return queue.removeFirst()
+        return try queue.removeFirst().get()
     }
 
     func callCount() -> Int { presentedTokens.count }
@@ -173,7 +174,8 @@ final class RefreshTransientFailureTests: XCTestCase {
         _ script: [DpopRefreshHTTPResult],
         fixtures: TokenFixtures,
         dpopBound: Bool = false,
-        biometricLock: Bool = false
+        biometricLock: Bool = false,
+        steps: [Result<DpopRefreshHTTPResult, Error>]? = nil
     ) async throws -> Harness {
         StubURLProtocol.responses[jwksHost] = (fixtures.jwksJSON, 200, ["Content-Type": "application/json"])
         let config = try RakomiAuthConfiguration(
@@ -202,7 +204,7 @@ final class RefreshTransientFailureTests: XCTestCase {
             let session = try await controller.enableDpop(prover: CryptoKitDpopProver(preferSecureEnclave: false))
             await session.observeTokenType("DPoP", attachedProof: true)
         }
-        let transport = ScriptedRefreshTransport(script)
+        let transport = steps.map { ScriptedRefreshTransport(steps: $0) } ?? ScriptedRefreshTransport(script)
         await controller.setDpopTransport(transport)
         return Harness(
             controller: controller,
@@ -509,6 +511,27 @@ final class RefreshTransientFailureTests: XCTestCase {
         XCTAssertEqual(seconds, 90, accuracy: 1.5)
     }
 
+    func testRetryAfterReadsTheThreeHttpDateFormsAsGmtAndCapsAtOneDay() {
+        let now = Date(timeIntervalSince1970: 1_783_850_400)  // Sun, 12 Jul 2026 10:00:00 GMT
+        func parse(_ value: String?) -> TimeInterval? { RefreshFailure.parseRetryAfter(value, now: now) }
+        XCTAssertEqual(parse("Sun, 12 Jul 2026 10:00:30 GMT"), 30)
+        XCTAssertEqual(parse("Sunday, 12-Jul-26 10:00:30 GMT"), 30)
+        XCTAssertEqual(parse("Sun Jul 12 10:00:30 2026"), 30)
+        XCTAssertEqual(parse("Mon Jul 13 10:00:00 2026"), 86_400)
+        XCTAssertEqual(parse("Sun, 19 Jul 2026 10:00:00 GMT"), 86_400)
+        XCTAssertEqual(parse("999999999999999999999"), 86_400)
+        for past in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+            XCTAssertEqual(parse(past), 0, past)
+        }
+        let malformed = [
+            "", "-5", "+5", "1.5", "5s", "Sun, 6 Jul 2026 10:00:30 GMT", "Sun, 12 Jul 2026 10:00:30 UTC",
+            "Sun, 31 Feb 2026 10:00:30 GMT",
+        ]
+        for bad in malformed {
+            XCTAssertNil(parse(bad), bad)
+        }
+    }
+
     func testUnparseableRetryAfterIsNotInvented() async throws {
         let h = try await makeHarness([response(503, retryAfter: "soon")], fixtures: try TokenFixtures.load())
         let err = try await expectRefreshError(h)
@@ -647,6 +670,132 @@ final class RefreshTransientFailureTests: XCTestCase {
         guard case .signedOut = state else { return XCTFail("expected signedOut, got \(state)") }
         let stored = await h.adapter.storageRead(key: h.refreshKey)
         XCTAssertNil(stored)
+    }
+
+    // MARK: The one rule for a refresh whose answer may have been lost
+    //
+    // The same cases as packages/sdk-core/test/fixtures/refresh-lost-answer-vectors.json.
+
+    private func transportError(_ code: URLError.Code) -> Result<DpopRefreshHTTPResult, Error> {
+        .failure(SdkError(code: .networkError, reason: .network, errorMessage: "url_error_\(code.rawValue)"))
+    }
+
+    private func settledSession(_ h: Harness, _ fixtures: TokenFixtures) async throws {
+        _ = try await h.controller.refresh(force: true)
+        let state = await h.controller.currentState()
+        guard case .authenticated = state else { return XCTFail("expected authenticated, got \(state)") }
+    }
+
+    func testRuleConnectionRefusedSendsOnceAndKeepsSessionAndToken() async throws {
+        for dpopBound in [false, true] {
+            let h = try await makeHarness(
+                [],
+                fixtures: try TokenFixtures.load(),
+                dpopBound: dpopBound,
+                steps: [transportError(.cannotConnectToHost)]
+            )
+            let err = try await expectRefreshError(h)
+            XCTAssertEqual(err.reason == .refreshNetwork || err.reason == .network, true)
+            let calls = await h.transport.callCount()
+            XCTAssertEqual(calls, 1, "a request that never left is not retried at once")
+            await assertSessionKept(h)
+        }
+    }
+
+    func testRuleOfflineAndDnsFailureNeverLeft() async throws {
+        for code in [URLError.Code.notConnectedToInternet, .cannotFindHost, .dnsLookupFailed] {
+            let h = try await makeHarness(
+                [],
+                fixtures: try TokenFixtures.load(),
+                steps: [transportError(code)]
+            )
+            _ = try await expectRefreshError(h)
+            let calls = await h.transport.callCount()
+            XCTAssertEqual(calls, 1, "\(code)")
+            await assertSessionKept(h)
+        }
+    }
+
+    func testRuleTimeoutAfterSendLostTwiceNeverPresentsTheTokenAgain() async throws {
+        for dpopBound in [false, true] {
+            let fixtures = try TokenFixtures.load()
+            let h = try await makeHarness(
+                [],
+                fixtures: fixtures,
+                dpopBound: dpopBound,
+                steps: [.success(fixtures.okBody()), transportError(.timedOut), transportError(.timedOut)]
+            )
+            try await settledSession(h, fixtures)
+            let err = try await expectRefreshError(h)
+            XCTAssertEqual(err.errorMessage, "refresh_outcome_unknown")
+            let calls = await h.transport.callCount()
+            XCTAssertEqual(calls, 3, "one refresh, then exactly one immediate retry of the lost one")
+            let tokens = await h.transport.tokens()
+            XCTAssertEqual(tokens[1], tokens[2], "the retry presents the SAME token")
+            // The token is gone; the access token serves until it expires.
+            let stored = await h.adapter.storageRead(key: h.refreshKey)
+            XCTAssertNil(stored, "the presumed-consumed token is dropped, never presented again")
+            let state = await h.controller.currentState()
+            if case .signedOut = state { XCTFail("the session must stay until the access token expires") }
+            // Never a later resend.
+            _ = await refreshError(h)
+            let after = await h.transport.callCount()
+            XCTAssertEqual(after, 3)
+        }
+    }
+
+    func testRuleGatewayErrorRetriedOnceThenUnknown() async throws {
+        let h = try await makeHarness([response(502), response(502)], fixtures: try TokenFixtures.load())
+        let err = try await expectRefreshError(h)
+        XCTAssertEqual(err.errorMessage, "refresh_outcome_unknown")
+        let calls = await h.transport.callCount()
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testRuleLostThenAnsweredUsesTheAnswer() async throws {
+        let fixtures = try TokenFixtures.load()
+        let h = try await makeHarness(
+            [],
+            fixtures: fixtures,
+            steps: [transportError(.networkConnectionLost), .success(fixtures.okBody())]
+        )
+        _ = try await h.controller.refresh(force: true)
+        let calls = await h.transport.callCount()
+        XCTAssertEqual(calls, 2)
+        let state = await h.controller.currentState()
+        guard case .authenticated = state else { return XCTFail("expected authenticated, got \(state)") }
+    }
+
+    func testRuleLostThenInvalidGrantEndsTheSession() async throws {
+        let h = try await makeHarness(
+            [],
+            fixtures: try TokenFixtures.load(),
+            steps: [transportError(.timedOut), .success(response(400, body: #"{"error":"invalid_grant"}"#))]
+        )
+        let err = try await expectRefreshError(h)
+        XCTAssertEqual(err.reason, .refreshRevoked)
+        let calls = await h.transport.callCount()
+        XCTAssertEqual(calls, 2)
+        await assertSignedOut(h)
+    }
+
+    func testRuleServiceUnavailableIsAnAnswerAndIsNotRetriedAtOnce() async throws {
+        let h = try await makeHarness([response(503, retryAfter: "30")], fixtures: try TokenFixtures.load())
+        _ = try await expectRefreshError(h)
+        let calls = await h.transport.callCount()
+        XCTAssertEqual(calls, 1)
+        await assertSessionKept(h)
+    }
+
+    func testRequestNeverSentClassification() {
+        XCTAssertTrue(RefreshFailure.isRequestNeverSent(URLError(.cannotConnectToHost)))
+        XCTAssertTrue(RefreshFailure.isRequestNeverSent(URLError(.notConnectedToInternet)))
+        XCTAssertTrue(RefreshFailure.isRequestNeverSent(URLError(.dnsLookupFailed)))
+        XCTAssertFalse(RefreshFailure.isRequestNeverSent(URLError(.timedOut)))
+        XCTAssertFalse(RefreshFailure.isRequestNeverSent(URLError(.networkConnectionLost)))
+        XCTAssertTrue(RefreshFailure.isRetryOnceStatus(502))
+        XCTAssertFalse(RefreshFailure.isRetryOnceStatus(503))
+        XCTAssertFalse(RefreshFailure.isRetryOnceStatus(522))
     }
 
     // MARK: Classification (shared by both paths)

@@ -13,6 +13,8 @@ public actor RakomiAuth {
     private nonisolated let mfa: MFA
     private nonisolated let deviceCode: DeviceCode
     private nonisolated let deepLink: DeepLinkHandler
+    /// Organizations of the signed-in user: list, create, switch, invitations, members.
+    public nonisolated let organizations: RakomiOrganizations
 
     public init(configuration: RakomiAuthConfiguration, adapter: any RakomiNativeAdapter) {
         let ctrl = RakomiAuthController(configuration: configuration, adapter: adapter)
@@ -22,6 +24,7 @@ public actor RakomiAuth {
         self.mfa = MFA(controller: ctrl)
         self.deviceCode = DeviceCode(controller: ctrl)
         self.deepLink = DeepLinkHandler(controller: ctrl)
+        self.organizations = RakomiOrganizations(controller: ctrl)
     }
 
     public init(configuration: RakomiAuthConfiguration) {
@@ -33,6 +36,7 @@ public actor RakomiAuth {
         self.mfa = MFA(controller: ctrl)
         self.deviceCode = DeviceCode(controller: ctrl)
         self.deepLink = DeepLinkHandler(controller: ctrl)
+        self.organizations = RakomiOrganizations(controller: ctrl)
     }
 
     // MARK: - Default per-configuration registry
@@ -113,15 +117,29 @@ public actor RakomiAuth {
     /// opening a browser on a request the server must reject.
     /// `additionalParameters` go on the authorization request; a reserved key
     /// (`RakomiAuthConfiguration.reservedAuthorizationParameters`) is refused.
-    public func signIn(withProvider provider: SocialProvider, additionalParameters: [String: String] = [:]) async {
-        await socialAuth.signIn(provider: provider, additionalParameters: additionalParameters)
+    /// `authentication` adds `acr_values`, `prompt` and `max_age`, for
+    /// example `AuthenticationRequest(acrValues: ["aal2"])`; a negative
+    /// `maxAge` reports `invalidConfig` (`max_age_invalid`).
+    public func signIn(
+        withProvider provider: SocialProvider,
+        authentication: AuthenticationRequest? = nil,
+        additionalParameters: [String: String] = [:]
+    ) async {
+        await socialAuth.signIn(
+            provider: provider,
+            authentication: authentication,
+            additionalParameters: additionalParameters
+        )
     }
 
     /// Browser sign-in with no provider hint — the hosted page offers whatever
-    /// the tenant has configured. `additionalParameters` as for
-    /// `signIn(withProvider:additionalParameters:)`.
-    public func signInWithBrowser(additionalParameters: [String: String] = [:]) async {
-        await socialAuth.signIn(additionalParameters: additionalParameters)
+    /// the tenant has configured. `authentication` and `additionalParameters`
+    /// as for `signIn(withProvider:authentication:additionalParameters:)`.
+    public func signInWithBrowser(
+        authentication: AuthenticationRequest? = nil,
+        additionalParameters: [String: String] = [:]
+    ) async {
+        await socialAuth.signIn(authentication: authentication, additionalParameters: additionalParameters)
     }
 
     public func verifyMfa(challengeId: String, code: String) async {

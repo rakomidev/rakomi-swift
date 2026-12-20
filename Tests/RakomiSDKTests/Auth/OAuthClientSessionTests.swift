@@ -293,12 +293,18 @@ final class OAuthClientSessionTests: XCTestCase {
         )
     }
 
-    private func signIn(_ h: Harness, fixtures: Fixtures, oauthClientId: String?) async throws {
+    private func signIn(
+        _ h: Harness,
+        fixtures: Fixtures,
+        oauthClientId: String?,
+        tokenType: String? = nil
+    ) async throws {
         try await h.controller.completeSignIn(
             accessToken: fixtures.token,
             refreshToken: "rt_signed_in",
             expiresIn: 3600,
-            oauthClientId: oauthClientId
+            oauthClientId: oauthClientId,
+            tokenType: tokenType
         )
     }
 
@@ -372,8 +378,8 @@ final class OAuthClientSessionTests: XCTestCase {
         let fixtures = try Fixtures.load()
         let h = try await makeHarness([fixtures.ok(tokenType: "DPoP")], fixtures: fixtures)
         let dpop = try await h.controller.enableDpop(prover: CryptoKitDpopProver(preferSecureEnclave: false))
-        await dpop.observeTokenType("DPoP", attachedProof: true)
-        try await signIn(h, fixtures: fixtures, oauthClientId: clientId)
+        _ = dpop
+        try await signIn(h, fixtures: fixtures, oauthClientId: clientId, tokenType: "DPoP")
 
         _ = try await h.controller.refresh(force: true)
 

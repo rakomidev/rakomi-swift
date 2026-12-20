@@ -22,12 +22,14 @@
 //      server returned as `Bearer` is surfaced via `onDowngrade` / `isDowngraded`; it
 //      never silently proceeds as Bearer.
 //
-// COLD-START: the keypair is session-scoped; a fresh `DpopSession`
-// after an app restart has NOT observed a `DPoP` issuance, so `isBound` is `false`
-// and refresh attaches NO proof. Against a server in `on` mode the proof-less refresh
-// of an already-bound server session is rejected with the typed `invalid_dpop_proof`
-// → the app re-logins to re-bind a fresh key. Deterministic key persistence across a
-// restart is a separate, planned key-rotation change.
+// RESTART: the controller writes the session's key (`PersistableDpopProver.exportKey()`) and its
+// bound `jkt` to the Keychain-backed storage while the session is bound, and deletes both when the
+// session ends. `enableDpop` restores the key and calls `restoreBinding(persistedJkt:)`: when the
+// restored key's `jkt` equals the stored one the session is bound again and the next refresh carries
+// a proof from the same key. When it does not (the key is gone: a device restore, a Secure Enclave
+// key that cannot be loaded, a prover the app replaced) `bindingLost` is `true`; the controller ends
+// the session with `dpopKeyLost`, because its refresh token cannot be used without that key, and
+// never sends a proof-less refresh for it.
 
 import Foundation
 
@@ -45,7 +47,7 @@ public enum DpopDowngradeReason: String, Sendable, Equatable {
 /// single-flight refresh guard in the controller plus this actor isolation keep two
 /// concurrent refreshes from racing on `_bound`.
 public actor DpopSession {
-    private let prover: any DpopProver
+    private var prover: any DpopProver
     private let baseURL: String
     private let onDowngrade: (@Sendable (DpopDowngradeReason) -> Void)?
 
@@ -53,6 +55,7 @@ public actor DpopSession {
     private var _downgraded = false
     private var _downgradeNotified = false
     private var _boundJkt: String?
+    private var _bindingLost = false
 
     public init(
         prover: any DpopProver,
@@ -76,6 +79,70 @@ public actor DpopSession {
     /// The committed RFC 7638 thumbprint (`jkt`) of the session keypair, once bound.
     public var boundJkt: String? { _boundJkt }
 
+    /// `true` when a stored bound session was found at launch but the session's key is not the key
+    /// it was bound to (the stored `jkt` differs). Cleared by a new `DPoP` token response.
+    public var bindingLost: Bool { _bindingLost }
+
+    /// The prover's exported key, when the prover can persist one (`PersistableDpopProver`).
+    func exportedKey() throws -> String? {
+        try (prover as? any PersistableDpopProver)?.exportKey()
+    }
+
+    /// Re-establish the bound state stored by a previous launch. Bound again only when this
+    /// session's key has the stored thumbprint; otherwise `bindingLost`.
+    func restoreBinding(persistedJkt: String) async {
+        let current = try? await prover.jktHint()
+        if let current, constantTimeEquals(current, persistedJkt) {
+            _bound = true
+            _boundJkt = persistedJkt
+            _bindingLost = false
+        } else {
+            _bound = false
+            _bindingLost = true
+        }
+    }
+
+    /// Replace the key with a new one once the session it was bound to has ended, and forget the
+    /// bound state. Only a `PersistableDpopProver` can rotate; a custom prover keeps its key and the
+    /// app that owns it decides when to replace it. Returns whether the key changed.
+    @discardableResult
+    func rotateKey() throws -> Bool {
+        guard let persistable = prover as? any PersistableDpopProver else { return false }
+        prover = try persistable.rotated()
+        _bound = false
+        _boundJkt = nil
+        _bindingLost = false
+        _downgraded = false
+        return true
+    }
+
+    /// The bound state, to put back when a sign-in that was observed is then refused.
+    struct BoundState: Sendable {
+        let bound: Bool
+        let downgraded: Bool
+        let boundJkt: String?
+        let bindingLost: Bool
+    }
+
+    func boundState() -> BoundState {
+        BoundState(bound: _bound, downgraded: _downgraded, boundJkt: _boundJkt, bindingLost: _bindingLost)
+    }
+
+    /// Put back the state taken before a sign-in's `token_type` was observed: a sign-in the SDK
+    /// refuses leaves the binding of the session that is still live as it was. A downgrade already
+    /// reported to `onDowngrade` stays reported.
+    func restoreBoundState(_ state: BoundState) {
+        _bound = state.bound
+        _downgraded = state.downgraded
+        _boundJkt = state.boundJkt
+        _bindingLost = state.bindingLost
+    }
+
+    /// Forget a lost binding once the session it belonged to has ended.
+    func clearLostBinding() {
+        _bindingLost = false
+    }
+
     /// Resolve a finished compact proof STRING for the given method + target URL using
     /// the session's single keypair. Canonicalizes the FULL target into the RFC 9449
     /// §4.3 `htu`, then delegates signing to the prover. `target` may be an absolute
@@ -83,7 +150,15 @@ public actor DpopSession {
     /// returned string, never the prover. May throw if the signer
     /// fails or the URL is non-canonicalizable; callers map that to
     /// `dpop_prover_unavailable` and MUST NOT fall back to a proof-less call.
-    public func resolveProof(htm: String, target: String, nonce: String? = nil) async throws -> String {
+    ///
+    /// `accessToken`: the access token the request presents (`Authorization: DPoP …`); the proof then carries its
+    /// `ath` (RFC 9449 §4.2), without which the server refuses a bound access token.
+    public func resolveProof(
+        htm: String,
+        target: String,
+        nonce: String? = nil,
+        accessToken: String? = nil
+    ) async throws -> String {
         let absolute: String
         if let schemeRange = target.range(of: "://"),
             target[target.startIndex..<schemeRange.lowerBound].allSatisfy({
@@ -95,7 +170,8 @@ public actor DpopSession {
             absolute = "\(baseURL)\(target)"
         }
         let htu = try CanonicalUrl.canonicalize(absolute)
-        return try await prover.createProof(htm: htm, htu: htu, nonce: nonce)
+        let ath = accessToken.map { base64URLEncode(PKCE.sha256(Data($0.utf8))) }
+        return try await prover.createProof(htm: htm, htu: htu, nonce: nonce, ath: ath)
     }
 
     /// RFC 7638 thumbprint of the session keypair.
@@ -113,6 +189,7 @@ public actor DpopSession {
         if tokenType == "DPoP" {
             _bound = true
             _downgraded = false
+            _bindingLost = false
             if _boundJkt == nil {
                 _boundJkt = try? await prover.jktHint()
             }
@@ -121,6 +198,7 @@ public actor DpopSession {
         // Server signalled Bearer (or omitted token_type) — follow the server's
         // signal, never our own capability: the session is NOT bound.
         _bound = false
+        _boundJkt = nil
         if attachedProof {
             _downgraded = true
             if !_downgradeNotified {

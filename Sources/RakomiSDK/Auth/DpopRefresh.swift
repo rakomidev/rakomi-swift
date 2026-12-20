@@ -117,7 +117,8 @@ struct HTTPClientDpopRefreshTransport: DpopRefreshTransport {
                 method: "POST",
                 path: "/v1/auth/refresh",
                 body: ["refresh_token": refreshToken],
-                extraHeaders: headers
+                extraHeaders: headers,
+                timeout: rakomiRefreshRequestTimeout
             )
         case .tokenEndpoint(let url, let clientId):
             (data, http) = try await httpClient.sendForm(
@@ -127,7 +128,8 @@ struct HTTPClientDpopRefreshTransport: DpopRefreshTransport {
                     "refresh_token": refreshToken,
                     "client_id": clientId,
                 ],
-                extraHeaders: headers
+                extraHeaders: headers,
+                timeout: rakomiRefreshRequestTimeout
             )
         }
         return DpopRefreshHTTPResult.from(statusCode: http.statusCode, body: data, headers: http)
@@ -217,7 +219,7 @@ public enum DpopRefresh {
                 )
                 return await finish(http: http, session: session, attachedProof: false, now: now)
             } catch {
-                return .failure(networkError("refresh failed"))
+                return .failure(transportFailure(error))
             }
         }
 
@@ -242,7 +244,7 @@ public enum DpopRefresh {
                 dpopProof: proof
             )
         } catch {
-            return .failure(networkError("refresh failed"))
+            return .failure(transportFailure(error))
         }
 
         // ── Single bounded nonce retry: rebuild the proof (fresh jti) with
@@ -266,7 +268,7 @@ public enum DpopRefresh {
                     dpopProof: retryProof
                 )
             } catch {
-                return .failure(networkError("refresh failed"))
+                return .failure(transportFailure(error))
             }
         }
 
@@ -366,8 +368,16 @@ public enum DpopRefresh {
         SdkError(code: .refreshFailed, reason: .dpopProverUnavailable, errorMessage: message)
     }
 
-    private static func networkError(_ message: String) -> SdkError {
-        SdkError(code: .refreshFailed, reason: .network, errorMessage: message)
+    /// A transport failure of the refresh POST. A request that provably never left (not connected,
+    /// host not found, …) carries `RefreshFailure.requestNotSentMessage`: the token was not
+    /// presented. Any other failure may have reached the server: `RefreshFailure.answerLostMessage`.
+    private static func transportFailure(_ error: Error) -> SdkError {
+        SdkError(
+            code: .refreshFailed,
+            reason: .network,
+            errorMessage: RefreshFailure.isRequestNeverSent(error)
+                ? RefreshFailure.requestNotSentMessage : RefreshFailure.answerLostMessage
+        )
     }
 }
 

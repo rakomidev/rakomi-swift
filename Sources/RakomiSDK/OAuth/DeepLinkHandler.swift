@@ -35,15 +35,13 @@ public actor DeepLinkHandler {
                 expectedState: state
             )
         } catch let err as SdkError {
-            await controller.emit(.error(err))
+            await controller.reportSignInFailure(err)
         } catch {
-            await controller.emit(
-                .error(
-                    SdkError(
-                        code: .oauthCallbackError,
-                        reason: .oauthProviderError,
-                        errorMessage: "deep_link_unknown"
-                    )
+            await controller.reportSignInFailure(
+                SdkError(
+                    code: .oauthCallbackError,
+                    reason: .oauthProviderError,
+                    errorMessage: "deep_link_unknown"
                 )
             )
         }
