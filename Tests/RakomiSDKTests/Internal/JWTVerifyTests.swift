@@ -16,6 +16,11 @@ final class JWTVerifyTests: XCTestCase {
             let issWrong: String
             let algNone: String
             let wrongKid: String
+            let typMediaType: String
+            let typUpperCase: String
+            let typIdToken: String
+            let typLogoutToken: String
+            let typAbsent: String
         }
         let jwks: JWKSet
         let issuer: String
@@ -82,6 +87,52 @@ final class JWTVerifyTests: XCTestCase {
         }
         let data = try Data(contentsOf: url)
         return try JSONDecoder().decode(Fixtures.self, from: data)
+    }
+
+    /// RFC 9068 §4: only a token typed as an access token verifies. Every
+    /// `typ*` fixture carries the happy token's claims, signed by the same key.
+    func testOnlyAccessTokenTypVerifies() throws {
+        let f = try loadFixtures()
+        let now = try fixtureNow(f)
+        let issuer = URL(string: f.issuer)!
+        for token in [f.tokens.happy, f.tokens.typMediaType, f.tokens.typUpperCase] {
+            XCTAssertNoThrow(
+                try JWTVerifier.verify(
+                    token: token,
+                    jwks: f.jwks,
+                    expectedIssuer: issuer,
+                    expectedAudience: f.audience,
+                    now: now
+                )
+            )
+        }
+        for (label, token) in [
+            ("JWT", f.tokens.typIdToken), ("logout+jwt", f.tokens.typLogoutToken), ("absent", f.tokens.typAbsent),
+        ] {
+            XCTAssertThrowsError(
+                try JWTVerifier.verify(
+                    token: token,
+                    jwks: f.jwks,
+                    expectedIssuer: issuer,
+                    expectedAudience: f.audience,
+                    now: now
+                ),
+                label
+            ) { error in
+                XCTAssertEqual((error as? SdkError)?.errorMessage, "jwt_typ_not_access_token", label)
+            }
+        }
+        // The OIDC ID-token check (requireAccessTokenTyp: false) still takes typ JWT.
+        XCTAssertNoThrow(
+            try JWTVerifier.verify(
+                token: f.tokens.typIdToken,
+                jwks: f.jwks,
+                expectedIssuer: issuer,
+                expectedAudience: f.audience,
+                requireAccessTokenTyp: false,
+                now: now
+            )
+        )
     }
 
     func testHappyPath() throws {

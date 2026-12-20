@@ -2,6 +2,69 @@
 
 Every minor release on the `0.x` line that changes the public API has a section here.
 
+## 0.7 → 0.8
+
+Update the package requirement to `from: "0.8.0"`.
+
+### `enableDpop` is `async` and restores the stored key
+
+`RakomiAuthController.enableDpop(prover:onDowngrade:)` reads the stored key and bound state, so it is
+`async`: `try await controller.enableDpop()`. Call it before `hydrate()` on every launch. Without a
+`prover` it restores the key a bound session stored instead of creating a new one; a stored bound
+session whose key is gone ends with `SdkErrorReason.dpopKeyLost`, and so does one found while DPoP is
+not enabled, so enable it on every launch.
+
+### `issuanceProof` throws and needs a `target`
+
+`issuanceProof(htm:target:)` is `async throws` and has no default `target`. It throws
+`dpopProverUnavailable` where it returned `nil` for a proof it could not build.
+
+### `PersistableDpopProver` requires `rotated()`
+
+A custom prover that adopts `PersistableDpopProver` implements `rotated()` and returns a prover with
+a new key; it is called at the sign-in after a session ended. A prover that does not adopt the
+protocol keeps its key, and the app decides when to replace it.
+
+### `completeSignIn` observes `token_type`
+
+`completeSignIn` takes `tokenType:` and `dpopProofSent:`. A sign-in whose token response says
+`Bearer`, or names no type, leaves the session unbound, whatever `observeDpopTokenType` was told
+before. Pass `tokenType: "DPoP"` when you complete a DPoP-bound sign-in yourself.
+
+### A failed sign-in keeps the signed-in session; `AuthEvent.signInFailed`
+
+A browser sign-in that fails while a session is signed in (a step-up cancelled, refused or answered with an error)
+leaves the state `.authenticated`, with no `.loading` while the step-up runs, and reports the failure as the new
+`AuthEvent.signInFailed(SdkError)` on `events`. Only a sign-in without a session reports `.error` as the state. A
+`switch` over `AuthEvent` needs the new case.
+
+### `acr_values`, `prompt` and `max_age` go through `AuthenticationRequest`
+
+They are reserved authorization parameters (`RakomiAuthConfiguration.reservedAuthorizationParameters`): an
+`additionalAuthorizationParameters` or `additionalParameters` entry naming one is refused with
+`authorization_parameter_reserved`. Pass them as `AuthenticationRequest(acrValues:prompt:maxAge:)` in the
+`authentication:` argument of `signInWithBrowser` or `signIn(withProvider:)`. A `prompt` that combines `none` with
+another value reports `invalidConfig` (`prompt_invalid`) and no browser opens.
+
+### A custom `DpopProver` puts `ath` into the proof
+
+`DpopProver.createProof` takes `ath:` and `DpopProofInput` has `ath` (RFC 9449 §4.2). For a request that presents an
+access token it is the base64url SHA-256 of that token, and a custom prover puts a non-nil `ath` into the proof
+payload. `DpopSession.resolveProof` takes `accessToken:` and computes it.
+
+### A browser sign-in needs an ID token with the `nonce` it sent
+
+Every browser sign-in sends a `nonce`. With the `openid` scope the code exchange requires the ID token, and its
+`nonce` claim must equal the one sent; otherwise `codeExchangeFailed` (`id_token_missing`,
+`id_token_nonce_mismatch`) and the issued tokens are revoked. A sign-in flow stored by 0.7 (no `nonce`) is refused
+like an unknown `state`, so a sign-in in progress across the update starts again. `completeSignIn` takes a `nonce:`
+argument.
+
+### Only an `at+jwt` token is an access token
+
+Access-token verification accepts only a JWT whose `typ` header is `at+jwt` or `application/at+jwt` (RFC 9068 §4).
+Every access token Rakomi issues carries it; a JWT of another type is refused (`jwt_typ_not_access_token`).
+
 ## 0.6 → 0.7
 
 Update the package requirement to `from: "0.7.0"`.

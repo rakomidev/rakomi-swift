@@ -17,13 +17,17 @@ public enum AuthEvent: Sendable, Equatable {
     case mfaChallengeVerified
     case sessionRevoked
     case userUpdated(User)
+    /// A sign-in that failed while a session was signed in (a step-up refused
+    /// or cancelled): that session stays as it was, and this is where the
+    /// failure is reported. Without a session the state is `.error` instead.
+    case signInFailed(SdkError)
 
     /// Audit-significance hint (per README "Audit logging" sub-section,
     /// Used by consumer apps that wire `events` into their
     /// audit log pipeline.
     public var auditSignificance: AuditSignificance {
         switch self {
-        case .signedIn, .signedOut, .sessionRevoked, .mfaChallengeVerified:
+        case .signedIn, .signedOut, .sessionRevoked, .mfaChallengeVerified, .signInFailed:
             return .high
         case .mfaChallengeRequired, .userUpdated:
             return .medium

@@ -10,6 +10,12 @@
 // required and must contain the expected audience, in scalar string OR array
 // form (RFC 7519 §4.1.3). `exp` is required (RFC 9068 §2.2). `nbf` is
 // validated only if present (RFC 7519 §4.1.5).
+//
+// Token type (RFC 9068 §4, RFC 8725 §3.11): with `requireAccessTokenTyp` (the
+// default) the header `typ` must be `at+jwt` or `application/at+jwt`, any
+// case; an ID token (`JWT`), logout token or a token without `typ` signed by
+// the same issuer is refused (`jwt_typ_not_access_token`). Only the OIDC
+// ID-token check passes `false`.
 
 import Foundation
 
@@ -53,6 +59,16 @@ struct VerifiedJWT: Sendable {
     let user: User
 }
 
+/// The header `typ` of an access token (RFC 9068 §2.1).
+let accessTokenJWTTyp = "at+jwt"
+
+/// `at+jwt` or `application/at+jwt` in any case (RFC 9068 §4, RFC 7515
+/// §4.1.9); an absent `typ` is `false`.
+func isAccessTokenTyp(_ typ: String?) -> Bool {
+    guard let lower = typ?.lowercased() else { return false }
+    return lower == accessTokenJWTTyp || lower == "application/\(accessTokenJWTTyp)"
+}
+
 enum JWTVerifier {
     /// Verify `token` using JWKS. Throws `SdkError` on failure.
     /// `iss` must equal `expectedIssuer` exactly, `aud` must contain
@@ -63,6 +79,7 @@ enum JWTVerifier {
         jwks: JWKSet,
         expectedIssuer: URL,
         expectedAudience: String,
+        requireAccessTokenTyp: Bool = true,
         now: Date = Date()
     ) throws -> VerifiedJWT {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
@@ -95,6 +112,13 @@ enum JWTVerifier {
                 code: .codeExchangeFailed,
                 reason: .invalidCredentials,
                 errorMessage: "jwt_alg_rejected_\(alg)"
+            )
+        }
+        if requireAccessTokenTyp && !isAccessTokenTyp(header.typ) {
+            throw SdkError(
+                code: .codeExchangeFailed,
+                reason: .invalidCredentials,
+                errorMessage: "jwt_typ_not_access_token"
             )
         }
 

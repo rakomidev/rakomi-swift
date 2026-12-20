@@ -46,6 +46,18 @@ public enum StorageKeys {
         return "\(storageNamespace).id_token.\(tenantId)"
     }
 
+    /// The DPoP key of a bound session, as `PersistableDpopProver.exportKey()` wrote it:
+    /// `rakomi.v1.dpop_key.<tenantId>`. Written while the session is bound; deleted with it.
+    static func dpopKey(tenantId: String) -> String {
+        return "\(storageNamespace).dpop_key.\(tenantId)"
+    }
+
+    /// The thumbprint (`jkt`) a stored session is bound to: `rakomi.v1.dpop_jkt.<tenantId>`.
+    /// Present means the session is DPoP-bound and every refresh needs a proof from that key.
+    static func dpopBoundJkt(tenantId: String) -> String {
+        return "\(storageNamespace).dpop_jkt.\(tenantId)"
+    }
+
     /// Cached JWKS key: `rakomi.v1.jwks.<tenantId>[.h.<host>]`.
     ///
     /// **Per-host scoping**: `host`, when given, is appended as an additional

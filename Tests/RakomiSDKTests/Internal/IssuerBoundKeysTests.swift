@@ -31,7 +31,7 @@ final class IssuerBoundKeysTests: XCTestCase {
     }
 
     private func signingInput(alg: String, kid: String, claims: [String: Any]) throws -> String {
-        let header = try JSONSerialization.data(withJSONObject: ["alg": alg, "kid": kid, "typ": "JWT"])
+        let header = try JSONSerialization.data(withJSONObject: ["alg": alg, "kid": kid, "typ": "at+jwt"])
         let payload = try JSONSerialization.data(withJSONObject: claims)
         return "\(Self.b64url(header)).\(Self.b64url(payload))"
     }
@@ -131,40 +131,42 @@ final class IssuerBoundKeysTests: XCTestCase {
         )
     }
 
+    private let documentURL = URL(string: "https://auth.example.test/.well-known/openid-configuration")!
+
     func testExtractJWKSURIRequiresTheExactIssuerAndHTTPS() throws {
-        let ok = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"https://keys.example.test/j"}"#
+        let ok = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"https://auth.example.test/j"}"#
         XCTAssertEqual(
-            try IssuerDiscovery.extractJWKSURI(document: Data(ok.utf8), issuer: issuer).absoluteString,
-            "https://keys.example.test/j"
+            try IssuerDiscovery.extractJWKSURI(document: Data(ok.utf8), issuer: issuer, documentURL: documentURL).absoluteString,
+            "https://auth.example.test/j"
         )
-        let other = #"{"issuer":"https://auth.example.test/t/tn_other","jwks_uri":"https://keys.example.test/j"}"#
-        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(other.utf8), issuer: issuer)) {
+        let other = #"{"issuer":"https://auth.example.test/t/tn_other","jwks_uri":"https://auth.example.test/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(other.utf8), issuer: issuer, documentURL: documentURL)) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
         }
-        let http = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"http://keys.example.test/j"}"#
-        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(http.utf8), issuer: issuer))
+        let http = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"http://auth.example.test/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(http.utf8), issuer: issuer, documentURL: documentURL))
     }
 
     /// RFC 8414 §3.3 / OIDC Discovery §4.3: the document's `issuer` is
     /// identical to the expected one; a trailing slash is another issuer.
     func testDiscoveryIssuerMustBeIdentical() throws {
-        let exact = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"https://keys.example.test/j"}"#
+        let exact = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"https://auth.example.test/j"}"#
         XCTAssertEqual(
-            try IssuerDiscovery.extractJWKSURI(document: Data(exact.utf8), issuer: issuer).absoluteString,
-            "https://keys.example.test/j"
+            try IssuerDiscovery.extractJWKSURI(document: Data(exact.utf8), issuer: issuer, documentURL: documentURL).absoluteString,
+            "https://auth.example.test/j"
         )
         let slashed =
-            #"{"issuer":"https://auth.example.test/t/tn_abc/test/","jwks_uri":"https://keys.example.test/j"}"#
-        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(slashed.utf8), issuer: issuer)) {
+            #"{"issuer":"https://auth.example.test/t/tn_abc/test/","jwks_uri":"https://auth.example.test/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(slashed.utf8), issuer: issuer, documentURL: documentURL)) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
         }
         let slashedIssuer = URL(string: "https://auth.example.test/t/tn_abc/test/")!
-        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(exact.utf8), issuer: slashedIssuer)) {
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(exact.utf8), issuer: slashedIssuer, documentURL: documentURL)) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
         }
         let doubled =
-            #"{"issuer":"https://auth.example.test/t/tn_abc/test//","jwks_uri":"https://keys.example.test/j"}"#
-        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(doubled.utf8), issuer: issuer)) {
+            #"{"issuer":"https://auth.example.test/t/tn_abc/test//","jwks_uri":"https://auth.example.test/j"}"#
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(doubled.utf8), issuer: issuer, documentURL: documentURL)) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_issuer_mismatch")
         }
     }
@@ -173,12 +175,14 @@ final class IssuerBoundKeysTests: XCTestCase {
         for loopback in ["http://localhost:3001/j", "http://127.0.0.1:3001/j", "http://[::1]:3001/j"] {
             let doc = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"\#(loopback)"}"#
             XCTAssertEqual(
-                try IssuerDiscovery.extractJWKSURI(document: Data(doc.utf8), issuer: issuer).absoluteString,
+                try IssuerDiscovery.extractJWKSURI(
+                    document: Data(doc.utf8), issuer: issuer, documentURL: URL(string: loopback)!
+                ).absoluteString,
                 loopback
             )
         }
         let lan = #"{"issuer":"https://auth.example.test/t/tn_abc/test","jwks_uri":"http://10.1.0.5/j"}"#
-        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(lan.utf8), issuer: issuer)) {
+        XCTAssertThrowsError(try IssuerDiscovery.extractJWKSURI(document: Data(lan.utf8), issuer: issuer, documentURL: documentURL)) {
             XCTAssertEqual(($0 as? SdkError)?.errorMessage, "jwks_discovery_jwks_uri_invalid")
         }
     }

@@ -297,7 +297,7 @@ actor JWKSCache {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, timeout: rakomiDefaultRequestTimeout)
         } catch let urlError as URLError {
             // Same reason as the sibling wrap in HTTPClient: an unwrapped
             // URLError escapes every `catch let ... as SdkError` on the way out

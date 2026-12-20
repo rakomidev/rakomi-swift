@@ -58,6 +58,22 @@ private final class DiscoveryURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+/// Where a browser sign-in keeps its flow in these tests: in memory, so what a flow leaves
+/// behind can be read (the Keychain of a test host cannot be relied on to show it).
+private actor RecordingFlowStorage: OAuthFlowStorage {
+    private var values: [String: String] = [:]
+    private(set) var writes = 0
+
+    func read(key: String) -> String? { values[key] }
+    func write(key: String, value: String) -> StorageWriteResult {
+        writes += 1
+        values[key] = value
+        return .success
+    }
+    func delete(key: String) { values[key] = nil }
+    var keys: [String] { Array(values.keys) }
+}
+
 final class TenantIssuerDiscoveryTests: XCTestCase {
 
     private let tenantIssuer = "https://api.rakomi.com/t/tn_0123456789abcdef0123456789abcdef"
@@ -79,7 +95,11 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
         """
     }
 
-    private func controller(issuer: String, adapter: TestAdapter = TestAdapter()) throws -> RakomiAuthController {
+    private func controller(
+        issuer: String,
+        adapter: TestAdapter = TestAdapter(),
+        flowStorage: (any OAuthFlowStorage)? = nil
+    ) throws -> RakomiAuthController {
         let configuration = try RakomiAuthConfiguration(
             redirectURI: URL(string: "com.example.app://callback")!,
             apiBaseURL: URL(string: apiBase)!,
@@ -92,7 +112,8 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
             configuration: configuration,
             adapter: adapter,
             jwksSession: URLSession(configuration: stub),
-            apiSession: URLSession(configuration: stub)
+            apiSession: URLSession(configuration: stub),
+            oauthFlowStorage: flowStorage
         )
     }
 
@@ -135,6 +156,44 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
             ["/t/tn_0123456789abcdef0123456789abcdef/.well-known/openid-configuration"],
             "the platform root document must not be read for a tenant issuer"
         )
+    }
+
+    private let productionShapedDocument = """
+        {"issuer":"https://api.rakomi.com",
+         "authorization_endpoint":"https://accounts.rakomi.com/authorize",
+         "token_endpoint":"https://api.rakomi.com/oauth/token",
+         "revocation_endpoint":"https://api.rakomi.com/oauth/revoke",
+         "jwks_uri":"https://api.rakomi.com/.well-known/jwks.json",
+         "device_authorization_endpoint":"https://api.rakomi.com/oauth/device/code",
+         "backchannel_authentication_endpoint":"https://api.rakomi.com/oauth/bc-authorize",
+         "registration_endpoint":"https://api.rakomi.com/oauth/register",
+         "userinfo_endpoint":"https://api.rakomi.com/oauth/userinfo",
+         "end_session_endpoint":"https://accounts.rakomi.com/logout"}
+        """
+
+    func testProductionShapedDiscoveryDocumentApiAndAccountsHostsParses() async throws {
+        DiscoveryURLProtocol.respond(
+            "https://api.rakomi.com/.well-known/openid-configuration",
+            json: productionShapedDocument
+        )
+        let ctrl = try controller(issuer: "https://api.rakomi.com")
+
+        let metadata = try await ctrl.authorizationServerMetadata()
+
+        XCTAssertEqual(metadata.authorizationEndpoint.absoluteString, "https://accounts.rakomi.com/authorize")
+        XCTAssertEqual(metadata.endSessionEndpoint?.absoluteString, "https://accounts.rakomi.com/logout")
+        XCTAssertEqual(metadata.tokenEndpoint.absoluteString, "https://api.rakomi.com/oauth/token")
+        XCTAssertEqual(metadata.revocationEndpoint?.absoluteString, "https://api.rakomi.com/oauth/revoke")
+    }
+
+    func testProductionShapedDiscoveryDocumentApiAndAccountsHostsYieldsTheApiJwksUri() throws {
+        let issuer = URL(string: "https://api.rakomi.com")!
+        let jwks = try IssuerDiscovery.extractJWKSURI(
+            document: Data(productionShapedDocument.utf8),
+            issuer: issuer,
+            documentURL: URL(string: "https://api.rakomi.com/.well-known/openid-configuration")!
+        )
+        XCTAssertEqual(jwks.absoluteString, "https://api.rakomi.com/.well-known/jwks.json")
     }
 
     func testADocumentNamingAnotherIssuerIsRefused() async throws {
@@ -227,6 +286,43 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
         XCTAssertEqual(err?.redactedMessage, "iss_mismatch")
     }
 
+    /// A callback refused before its state is checked, and whether the flow's
+    /// stored state and verifier are gone afterwards.
+    private func refusedCallback(_ callback: (String) -> String) async throws -> (SdkError?, consumed: Bool) {
+        DiscoveryURLProtocol.respond(
+            "\(tenantIssuer)/.well-known/openid-configuration",
+            json: document(issuer: tenantIssuer, issSupported: true)
+        )
+        let ctrl = try controller(issuer: tenantIssuer)
+        let flow = try await ctrl.oauthStore.mint()
+        var error: SdkError?
+        do {
+            try await SocialAuth(controller: ctrl).processCallback(
+                callbackURL: URL(string: callback(flow.state))!,
+                oneTimeId: flow.oneTimeId,
+                expectedState: flow.state
+            )
+        } catch let err as SdkError {
+            error = err
+        }
+        let consumed = await ctrl.oauthStore.consume(oneTimeId: flow.oneTimeId) == nil
+        return (error, consumed)
+    }
+
+    func testAnIssRefusalSpendsTheFlow() async throws {
+        let (err, consumed) = try await refusedCallback {
+            "com.example.app://callback?code=c&state=\($0)&iss=https%3A%2F%2Fapi.rakomi.com"
+        }
+        XCTAssertEqual(err?.redactedMessage, "iss_mismatch")
+        XCTAssertTrue(consumed, "a refused callback leaves no state or verifier behind")
+    }
+
+    func testACallbackAtAnotherRedirectURISpendsTheFlow() async throws {
+        let (err, consumed) = try await refusedCallback { "com.other.app://callback?code=c&state=\($0)" }
+        XCTAssertEqual(err?.reason, .oauthRedirectMismatch)
+        XCTAssertTrue(consumed)
+    }
+
     func testTwoIssValuesAreRefusedWhicheverComesFirst() async throws {
         let encoded = tenantIssuer.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
         let err = try await callbackError(
@@ -286,6 +382,208 @@ final class TenantIssuerDiscoveryTests: XCTestCase {
         )
         XCTAssertEqual(err?.reason, .oauthUserCancelled)
         XCTAssertEqual(err?.redactedMessage, "access_denied")
+    }
+
+    /// RFC 6749 §4.1.2.1: an error response carries the request's `state`
+    /// too. It is checked, and the stored flow consumed, before the error is
+    /// read. `state` nil sends none.
+    private func errorResponse(state: (String) -> String?) async throws -> (SdkError?, consumed: Bool) {
+        DiscoveryURLProtocol.respond(
+            "\(tenantIssuer)/.well-known/openid-configuration",
+            json: document(issuer: tenantIssuer, issSupported: true)
+        )
+        let ctrl = try controller(issuer: tenantIssuer)
+        let flow = try await ctrl.oauthStore.mint()
+        let encoded = tenantIssuer.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        let statePair = state(flow.state).map { "&state=\($0)" } ?? ""
+        let callback = URL(string: "com.example.app://callback?error=access_denied&iss=\(encoded)\(statePair)")!
+        var error: SdkError?
+        do {
+            try await SocialAuth(controller: ctrl).processCallback(
+                callbackURL: callback,
+                oneTimeId: flow.oneTimeId,
+                expectedState: flow.state
+            )
+        } catch let err as SdkError {
+            error = err
+        }
+        let consumed = await ctrl.oauthStore.consume(oneTimeId: flow.oneTimeId) == nil
+        return (error, consumed)
+    }
+
+    func testAnErrorResponseWithAnotherStateIsAStateMismatch() async throws {
+        let (err, consumed) = try await errorResponse { _ in "other-state" }
+        XCTAssertEqual(err?.reason, .oauthStateMismatch)
+        XCTAssertEqual(err?.redactedMessage, "state_mismatch")
+        XCTAssertTrue(consumed, "the stored state and verifier are single use")
+    }
+
+    func testAnErrorResponseWithoutStateIsAStateMismatch() async throws {
+        let (err, consumed) = try await errorResponse { _ in nil }
+        XCTAssertEqual(err?.reason, .oauthStateMismatch)
+        XCTAssertEqual(err?.redactedMessage, "state_mismatch")
+        XCTAssertTrue(consumed)
+    }
+
+    func testAnErrorResponseWithItsStateIsItsErrorAndConsumesTheFlow() async throws {
+        let (err, consumed) = try await errorResponse { $0 }
+        XCTAssertEqual(err?.reason, .oauthUserCancelled)
+        XCTAssertTrue(consumed)
+        XCTAssertFalse(DiscoveryURLProtocol.requested().contains { $0.path == "/oauth/token" })
+    }
+
+    // MARK: A failed sign-in and the session that is there
+
+    /// A browser sign-in that fails (here: the error response of this very
+    /// request) with `signedIn` holding a session first.
+    private func failedSignIn(signedIn: Bool) async throws -> (RakomiAuthController, [AuthEvent]) {
+        DiscoveryURLProtocol.respond(
+            "\(tenantIssuer)/.well-known/openid-configuration",
+            json: document(issuer: tenantIssuer, issSupported: true)
+        )
+        let adapter = TestAdapter()
+        let ctrl = try controller(issuer: tenantIssuer, adapter: adapter)
+        if signedIn {
+            await ctrl.emit(
+                .authenticated(
+                    User(id: "usr_1"),
+                    Session(
+                        accessToken: "at",
+                        refreshToken: "rt",
+                        expiresAt: Date().addingTimeInterval(600),
+                        tenantId: "tn_1"
+                    )
+                )
+            )
+        }
+        await adapter.setBrowserResult(.cancelled)
+        let events = ctrl.eventStream
+        let collected = Task { () -> [AuthEvent] in
+            var seen: [AuthEvent] = []
+            for await event in events {
+                seen.append(event)
+                if case .signInFailed = event { break }
+            }
+            return seen
+        }
+        await SocialAuth(controller: ctrl).signIn(provider: .google)
+        // Without a session the failure is the state, not an event: nothing to wait for.
+        guard signedIn else {
+            collected.cancel()
+            return (ctrl, await collected.value)
+        }
+        // The subscription buffers from the moment `eventStream` was read, so the
+        // event sent before signIn returned is already waiting; the timeout only
+        // ends a stream that never sees it, and the test then fails on the events.
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            collected.cancel()
+        }
+        let seen = await collected.value
+        timeout.cancel()
+        return (ctrl, seen)
+    }
+
+    // MARK: A browser that ends before its callback spends the flow
+
+    /// A browser sign-in whose browser ends with `result`: the flow was stored, and nothing of it
+    /// (its state and PKCE verifier) is left after the sign-in returns.
+    private func assertBrowserEndSpendsTheFlow(
+        _ result: BrowserAuthSessionResult,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        DiscoveryURLProtocol.respond(
+            "\(tenantIssuer)/.well-known/openid-configuration",
+            json: document(issuer: tenantIssuer, issSupported: true)
+        )
+        let adapter = TestAdapter()
+        let storage = RecordingFlowStorage()
+        let ctrl = try controller(issuer: tenantIssuer, adapter: adapter, flowStorage: storage)
+        await adapter.setBrowserResult(result)
+
+        await SocialAuth(controller: ctrl).signIn(provider: .google)
+
+        let launched = await adapter.browserLaunchCount
+        XCTAssertEqual(launched, 1, "the browser was not opened", file: file, line: line)
+        let writes = await storage.writes
+        XCTAssertEqual(writes, 1, "no flow was stored", file: file, line: line)
+        let left = await storage.keys
+        XCTAssertEqual(left, [], "the flow's state and verifier were left behind", file: file, line: line)
+    }
+
+    func testACancelledBrowserSpendsTheFlow() async throws {
+        try await assertBrowserEndSpendsTheFlow(.cancelled)
+    }
+
+    func testAFailedBrowserSpendsTheFlow() async throws {
+        try await assertBrowserEndSpendsTheFlow(
+            .failed(SdkError(code: .oauthCallbackError, reason: .oauthProviderError, errorMessage: "browser_failed"))
+        )
+    }
+
+    func testAFailedStepUpKeepsTheSessionAndReportsTheFailureAsAnEvent() async throws {
+        let (ctrl, events) = try await failedSignIn(signedIn: true)
+        guard case .authenticated(let user, _) = await ctrl.currentState() else {
+            return XCTFail("the session was replaced: \(await ctrl.currentState())")
+        }
+        XCTAssertEqual(user.id, "usr_1")
+        guard case .signInFailed(let error) = events.last else { return XCTFail("no signInFailed event: \(events)") }
+        XCTAssertEqual(error.reason, .oauthUserCancelled)
+    }
+
+    /// A deep-link callback that is refused (here: it arrives at another
+    /// redirect URI) while a session is signed in.
+    func testARefusedDeepLinkCallbackKeepsTheSessionAndReportsTheFailureAsAnEvent() async throws {
+        let ctrl = try controller(issuer: tenantIssuer)
+        await ctrl.emit(
+            .authenticated(
+                User(id: "usr_1"),
+                Session(
+                    accessToken: "at",
+                    refreshToken: "rt",
+                    expiresAt: Date().addingTimeInterval(600),
+                    tenantId: "tn_1"
+                )
+            )
+        )
+        let events = ctrl.eventStream
+        await DeepLinkHandler(controller: ctrl).handle(URL(string: "com.other.app://callback?state=s1&ott=o1")!)
+        let first = Task { () -> AuthEvent? in
+            for await event in events { return event }
+            return nil
+        }
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            first.cancel()
+        }
+        let event = await first.value
+        timeout.cancel()
+        guard case .authenticated(let user, _) = await ctrl.currentState() else {
+            return XCTFail("the session was replaced: \(await ctrl.currentState())")
+        }
+        XCTAssertEqual(user.id, "usr_1")
+        guard case .signInFailed(let error) = event else {
+            return XCTFail("no signInFailed event: \(String(describing: event))")
+        }
+        XCTAssertEqual(error.reason, .oauthRedirectMismatch)
+    }
+
+    func testARefusedDeepLinkCallbackWithoutASessionLeavesTheStateAsTheError() async throws {
+        let ctrl = try controller(issuer: tenantIssuer)
+        await DeepLinkHandler(controller: ctrl).handle(URL(string: "com.other.app://callback?state=s1&ott=o1")!)
+        guard case .error(let error) = await ctrl.currentState() else {
+            return XCTFail("expected the error state: \(await ctrl.currentState())")
+        }
+        XCTAssertEqual(error.reason, .oauthRedirectMismatch)
+    }
+
+    func testAFailedFirstSignInLeavesTheStateAsTheError() async throws {
+        let (ctrl, _) = try await failedSignIn(signedIn: false)
+        guard case .error(let error) = await ctrl.currentState() else {
+            return XCTFail("expected the error state: \(await ctrl.currentState())")
+        }
+        XCTAssertEqual(error.reason, .oauthUserCancelled)
     }
 
     // MARK: A server that does not announce `iss`

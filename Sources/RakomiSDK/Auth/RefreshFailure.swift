@@ -52,6 +52,59 @@ enum RefreshFailure {
         status >= 500 || status == 429 || status == 408
     }
 
+    // MARK: - The one rule for a refresh whose answer may have been lost
+    //
+    // The same in every Rakomi client SDK (see the docs page "A refresh whose answer was lost"):
+    //
+    // 1. The request provably never left (no connection was made: not connected, host not found,
+    //    cannot connect, DNS failure, a TLS failure before the request was written): keep the
+    //    session and the refresh token, mark it stale, retry later with the SAME token.
+    // 2. Sent, answer lost (a timeout after send, a dropped connection, an unreadable 5xx or gateway
+    //    answer): send the SAME token once more, at once, inside the server's 10-second
+    //    lost-response window. If that is lost too the token is presumed consumed: it is never
+    //    presented again, the current access token serves until it expires, then the session ends.
+    // 3. The server answered a 503 (with `Retry-After`), 521-523, 429, 408 or any error other than
+    //    `invalid_grant`: the token was not consumed; keep it and retry later with backoff.
+    //    `invalid_grant` ends the session.
+    // 4. A 2xx whose body cannot be read: the server rotated the token; it is never presented again.
+
+    /// `errorMessage` of a transport failure whose request never left.
+    static let requestNotSentMessage = "refresh_request_not_sent"
+    /// `errorMessage` of a transport failure after which the request may have been received.
+    static let answerLostMessage = "refresh_answer_lost"
+
+    /// How long after sending the first refresh its failure may arrive for the SDK still to retry.
+    /// The server keeps a lost rotation for 10 seconds; the margin covers the retry's own trip.
+    static let retryOnceDeadline: TimeInterval = 8
+
+    /// `true` for a 5xx after which the server may already have rotated the token: any 5xx except
+    /// 503 and 521-523 (the request never reached an origin that could rotate it).
+    static func isRetryOnceStatus(_ status: Int) -> Bool {
+        (500...599).contains(status) && status != 503 && !(521...523).contains(status)
+    }
+
+    private static let neverSentURLErrors: Set<Int> = [
+        URLError.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+        .dataNotAllowed, .secureConnectionFailed, .serverCertificateUntrusted,
+        .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot,
+    ].reduce(into: Set<Int>()) { $0.insert($1.rawValue) }
+
+    /// `true` when a transport failure proves the request never left (rule 1). A timeout or a
+    /// dropped connection is not proof. Reads a `URLError` or the `SdkError` the HTTP client maps
+    /// it to (`url_error_<code>`).
+    static func isRequestNeverSent(_ error: Error) -> Bool {
+        if let urlError = error as? URLError { return neverSentURLErrors.contains(urlError.code.rawValue) }
+        if let sdk = error as? SdkError {
+            if sdk.errorMessage == requestNotSentMessage { return true }
+            let prefix = "url_error_"
+            if let message = sdk.errorMessage, message.hasPrefix(prefix), let raw = Int(message.dropFirst(prefix.count))
+            {
+                return neverSentURLErrors.contains(raw)
+            }
+        }
+        return false
+    }
+
     /// `true` for an error code that rejects the publishable key a first-party
     /// refresh carries (`missing_api_key`, `invalid_api_key`,
     /// `api_key_disabled`, `api_key_expired`, …), not the refresh token.
@@ -97,16 +150,20 @@ enum RefreshFailure {
         return code.isEmpty ? nil : code
     }
 
-    /// Parse a `Retry-After` header (RFC 9110 §10.2.3) into seconds from `now`.
-    /// Both forms are accepted: delta-seconds and an HTTP-date. An absent or
-    /// unparseable value yields `nil` — a backoff is never invented.
+    /// The longest wait a `Retry-After` header can ask for (one day); a larger value is read as this.
+    static let maxRetryAfterHeader: TimeInterval = 86_400
+
+    /// Parse a `Retry-After` header (RFC 9110 §10.2.3) into seconds from `now`: delay-seconds (digits only) or
+    /// an HTTP-date in any of its three forms (IMF-fixdate, RFC 850, asctime — read as GMT). A past date is `0`;
+    /// a wait above `maxRetryAfterHeader` is capped to it. An absent or unparseable value (`-5`, `1.5`, a zone
+    /// other than GMT, a single-digit day) yields `nil` — a backoff is never invented.
     static func parseRetryAfter(_ header: String?, now: Date) -> TimeInterval? {
         guard let value = header?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
         if value.allSatisfy({ $0.isASCII && $0.isNumber }) {
-            return TimeInterval(value)
+            return min(TimeInterval(value) ?? maxRetryAfterHeader, maxRetryAfterHeader)
         }
-        guard let date = retryAfterDateFormatter.date(from: value) else { return nil }
-        return max(0, date.timeIntervalSince(now))
+        guard let date = HTTPDate.parse(value, now: now) else { return nil }
+        return min(max(0, date.timeIntervalSince(now)), maxRetryAfterHeader)
     }
 
     /// The transient error both refresh paths surface: the session is kept.
@@ -128,6 +185,9 @@ enum RefreshFailure {
     /// `true` for a refresh failure after which the stored credential is still
     /// in place and a later attempt may succeed.
     static func keepsSession(_ err: SdkError) -> Bool {
+        // The signing keys could not be fetched (a JWKS outage, a blocked host): a network
+        // failure, not a refusal of the session.
+        if err.code == .networkError { return true }
         guard err.code == .refreshFailed else { return false }
         switch err.reason {
         case .refreshNetwork, .network: return true
@@ -137,10 +197,73 @@ enum RefreshFailure {
     }
 }
 
-private let retryAfterDateFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "en_US_POSIX")
-    f.timeZone = TimeZone(identifier: "GMT")
-    f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-    return f
-}()
+/// RFC 9110 §5.6.7 HTTP-date: the preferred IMF-fixdate and the two obsolete forms a recipient must still accept.
+/// The day name is not checked against the date, as in the other Rakomi SDKs.
+enum HTTPDate {
+    private static let months = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+    private static let monthIndex: [String: Int] = Dictionary(
+        uniqueKeysWithValues: months.split(separator: "|").enumerated().map { (String($1), $0 + 1) }
+    )
+    // Captures, in order: day, month, year, hour, minute, second.
+    private static let imfFixdate = regex(
+        #"^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (\#(months)) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$"#
+    )
+    private static let rfc850 = regex(
+        #"^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(\#(months))-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$"#
+    )
+    // Captures, in order: month, day, hour, minute, second, year.
+    private static let asctime = regex(
+        #"^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\#(months)) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$"#
+    )
+
+    private static func regex(_ pattern: String) -> NSRegularExpression {
+        // The patterns are constants; a typo fails every test that reads a date.
+        try! NSRegularExpression(pattern: pattern)
+    }
+
+    private static func groups(_ re: NSRegularExpression, _ value: String) -> [String]? {
+        let range = NSRange(value.startIndex..., in: value)
+        guard let m = re.firstMatch(in: value, range: range) else { return nil }
+        return (1..<m.numberOfRanges).map { i in
+            Range(m.range(at: i), in: value).map { String(value[$0]) } ?? ""
+        }
+    }
+
+    static func parse(_ value: String, now: Date) -> Date? {
+        if let g = groups(imfFixdate, value) {
+            return utc(year: Int(g[2]), month: g[1], day: g[0], time: Array(g[3...5]))
+        }
+        if let g = groups(rfc850, value), let yy = Int(g[2]) {
+            // A two-digit year more than 50 years in the future is in the past century.
+            let nowYear = gregorianGMT.component(.year, from: now)
+            var year = nowYear - nowYear % 100 + yy
+            if year > nowYear + 50 { year -= 100 }
+            return utc(year: year, month: g[1], day: g[0], time: Array(g[3...5]))
+        }
+        if let g = groups(asctime, value) {
+            return utc(year: Int(g[5]), month: g[0], day: g[1], time: Array(g[2...4]))
+        }
+        return nil
+    }
+
+    private static let gregorianGMT: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "GMT") ?? TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }()
+
+    private static func utc(year: Int?, month: String, day: String, time: [String]) -> Date? {
+        let parts = DateComponents(
+            calendar: gregorianGMT,
+            timeZone: gregorianGMT.timeZone,
+            year: year,
+            month: monthIndex[month],
+            day: Int(day.trimmingCharacters(in: .whitespaces)),
+            hour: Int(time[0]),
+            minute: Int(time[1]),
+            second: Int(time[2])
+        )
+        guard parts.isValidDate else { return nil }
+        return parts.date
+    }
+}

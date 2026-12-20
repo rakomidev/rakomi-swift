@@ -54,6 +54,31 @@ final class OAuthStateTests: XCTestCase {
             "consume() must AWAIT the delete before returning — an un-awaited fire-and-forget delete narrows the single-use guarantee under actor reentrancy"
         )
     }
+
+    /// The `max_age` of a sign-in is stored with that sign-in's own flow: a flow left unfinished
+    /// (the browser abandoned) never lends its `max_age` to the next one.
+    func testMaxAgeOfAnAbandonedFlowDoesNotApplyToTheNext() async throws {
+        let store = OAuthStateStore(storage: InMemoryStorage().asKeychain())
+        let abandoned = try await store.mint(maxAge: 60)
+        let next = try await store.mint()
+        let consumed = await store.consume(oneTimeId: next.oneTimeId)
+        XCTAssertNotNil(consumed)
+        XCTAssertNil(consumed?.maxAge)
+        let left = await store.consume(oneTimeId: abandoned.oneTimeId)
+        XCTAssertEqual(left?.maxAge, 60)
+    }
+
+    /// Every flow gets its own 43-character nonce, stored with the flow for the code exchange.
+    func testEachFlowStoresItsOwnNonce() async throws {
+        let store = OAuthStateStore(storage: InMemoryStorage().asKeychain())
+        let a = try await store.mint()
+        let b = try await store.mint()
+        XCTAssertEqual(a.nonce.count, 43)
+        XCTAssertNotEqual(a.nonce, b.nonce)
+        XCTAssertNotEqual(a.nonce, a.state)
+        let consumed = await store.consume(oneTimeId: a.oneTimeId)
+        XCTAssertEqual(consumed?.nonce, a.nonce)
+    }
 }
 
 // MARK: - Test-helper: in-memory storage adapter.

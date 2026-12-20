@@ -108,7 +108,8 @@ let configuration = try RakomiAuthConfiguration(
   requests; access tokens are then verified against that resource as their
   audience.
 - `additionalAuthorizationParameters` / `signInWithBrowser(additionalParameters:)`
-  add parameters such as `prompt` or `login_hint`; the SDK's own parameters
+  add parameters such as `login_hint` or `ui_locales`; the SDK's own parameters
+  (and `acr_values`, `prompt`, `max_age`, which go through `AuthenticationRequest`)
   cannot be set or overridden.
 - `signOut()` returns a `SignOutResult`: whether the server confirmed the end
   (revocation retried on a transport failure, 429 or 5xx) and, with
@@ -269,11 +270,11 @@ let start = try await RakomiAuth.shared.startDeviceAuthorization()
 ## Distribution
 
 ```
-.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.7.0")
+.package(url: "https://github.com/rakomidev/rakomi-swift", from: "0.8.0")
 ```
 
 Add `RakomiSDK` to your target's dependencies. Releases on this repository are tagged with bare
-SemVer (`X.Y.Z`, no prefix) — e.g. `0.7.0` — matching the `from:` version above.
+SemVer (`X.Y.Z`, no prefix) — e.g. `0.8.0` — matching the `from:` version above.
 
 ## Development
 

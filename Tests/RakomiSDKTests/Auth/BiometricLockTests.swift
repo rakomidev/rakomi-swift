@@ -12,7 +12,7 @@ import XCTest
 
 @testable import RakomiSDK
 
-/// Records every refresh token it is handed and answers 500 (a transient
+/// Records every refresh token it is handed and answers 503 (a transient
 /// failure that keeps the stored credential in place).
 private actor RecordingTransport: DpopRefreshTransport {
     private(set) var presented: [String] = []
@@ -24,7 +24,7 @@ private actor RecordingTransport: DpopRefreshTransport {
     ) async throws -> DpopRefreshHTTPResult {
         presented.append(refreshToken)
         return DpopRefreshHTTPResult(
-            statusCode: 500,
+            statusCode: 503,
             body: Data(),
             dpopNonce: nil,
             useDpopNonceChallenge: false,

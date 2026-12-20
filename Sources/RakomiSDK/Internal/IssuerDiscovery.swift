@@ -25,12 +25,39 @@ enum IssuerDiscovery {
         ].compactMap { $0 }
     }
 
-    /// `scheme://host[:port]` of `url`, an IPv6 literal host in brackets.
+    /// `true` only when both origins parse and are equal. Two URLs whose origin cannot be read are NOT the same
+    /// origin (fail closed).
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        guard let first = origin(of: a)?.lowercased(), let second = origin(of: b)?.lowercased() else { return false }
+        return first == second
+    }
+
+    /// Normalised origin of `url`: lowercase `scheme://host[:port]`, an IPv6 literal host in brackets, the
+    /// scheme's default port (https 443, http 80) left out so `https://x` and `https://x:443` are one origin.
+    /// `nil` (fail closed) for any other scheme, an empty host, userinfo, or a port that does not parse.
     static func origin(of url: URL) -> String? {
-        guard let scheme = url.scheme, let host = url.host, !host.isEmpty else { return nil }
-        let authorityHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+            let host = url.host, !host.isEmpty
+        else { return nil }
+        // Authority exactly as written: whatever follows the host must be a valid `:port`, else refuse.
+        let afterScheme = url.absoluteString.dropFirst(scheme.count + 3)
+        let authority = afterScheme.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+        guard !authority.contains("@") else { return nil }
+        let hostPart = authority.hasPrefix("[")
+            ? authority.prefix { $0 != "]" } + "]"
+            : String(authority.prefix { $0 != ":" })
+        let rest = authority.dropFirst(hostPart.count)
+        var port: Int?
+        if !rest.isEmpty {
+            guard rest.hasPrefix(":"), rest.count > 1, rest.dropFirst().allSatisfy({ $0.isASCII && $0.isNumber }),
+                let parsed = Int(rest.dropFirst()), (1...65535).contains(parsed)
+            else { return nil }
+            port = parsed
+        }
+        let lowerHost = host.lowercased()
+        let authorityHost = lowerHost.contains(":") && !lowerHost.hasPrefix("[") ? "[\(lowerHost)]" : lowerHost
         var origin = "\(scheme)://\(authorityHost)"
-        if let port = url.port { origin += ":\(port)" }
+        if let port, port != (scheme == "https" ? 443 : 80) { origin += ":\(port)" }
         return origin
     }
 
@@ -38,7 +65,7 @@ enum IssuerDiscovery {
     /// `issuer` must be identical to the expected one (OIDC Discovery §4.3; a
     /// trailing slash is another issuer); `jwks_uri` must be https (plain http
     /// only on a loopback host), the rule every discovered endpoint follows.
-    static func extractJWKSURI(document: Data, issuer: URL) throws -> URL {
+    static func extractJWKSURI(document: Data, issuer: URL, documentURL: URL) throws -> URL {
         let object = try? JSONSerialization.jsonObject(with: document) as? [String: Any]
         guard let docIssuer = object?["issuer"] as? String,
             docIssuer == issuer.absoluteString
@@ -58,6 +85,15 @@ enum IssuerDiscovery {
                 errorMessage: "jwks_discovery_jwks_uri_invalid"
             )
         }
+        // The keys come from the origin that served the document: another origin would let that document
+        // choose who vouches for the issuer's tokens.
+        guard sameOrigin(jwksURI, documentURL) else {
+            throw SdkError(
+                code: .networkError,
+                reason: .network,
+                errorMessage: "jwks_discovery_jwks_uri_off_origin"
+            )
+        }
         return jwksURI
     }
 
@@ -74,7 +110,7 @@ enum IssuerDiscovery {
             let data: Data
             let response: URLResponse
             do {
-                (data, response) = try await session.data(for: request)
+                (data, response) = try await session.data(for: request, timeout: rakomiDefaultRequestTimeout)
             } catch {
                 lastError = error
                 continue
@@ -89,7 +125,7 @@ enum IssuerDiscovery {
                 )
                 continue
             }
-            return try extractJWKSURI(document: data, issuer: issuer)
+            return try extractJWKSURI(document: data, issuer: issuer, documentURL: url)
         }
         if let sdkError = lastError as? SdkError { throw sdkError }
         throw SdkError(

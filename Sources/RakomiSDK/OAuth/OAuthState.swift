@@ -7,9 +7,19 @@
 
 import Foundation
 
+/// Where a flow's `state` and PKCE verifier are kept: the Keychain in production, a seam tests
+/// replace to observe what a flow leaves behind.
+protocol OAuthFlowStorage: Sendable {
+    func read(key: String) async -> String?
+    func write(key: String, value: String) async -> StorageWriteResult
+    func delete(key: String) async
+}
+
+extension KeychainStorage: OAuthFlowStorage {}
+
 /// Authority over OAuth `state` + `verifier` pairs. Owned by `RakomiAuth`.
 public actor OAuthStateStore {
-    let storage: KeychainStorage
+    let storage: any OAuthFlowStorage
     let now: () -> Date
 
     public init(storage: KeychainStorage, now: @escaping () -> Date = Date.init) {
@@ -17,10 +27,19 @@ public actor OAuthStateStore {
         self.now = now
     }
 
-    /// Mint a fresh `state` + PKCE pair, persist them, return the bundle.
-    public func mint() async throws -> OAuthFlowState {
+    init(flowStorage storage: any OAuthFlowStorage, now: @escaping () -> Date = Date.init) {
+        self.storage = storage
+        self.now = now
+    }
+
+    /// Mint a fresh `state`, `nonce` and PKCE pair, persist them (with the
+    /// `max_age` the request carries, if any), return the bundle. The `nonce`
+    /// (OpenID Connect Core §3.1.2.1) is 32 random bytes, base64url-encoded;
+    /// the code exchange requires the ID token to carry it.
+    public func mint(maxAge: Int? = nil) async throws -> OAuthFlowState {
         let stateBytes = try secureRandomBytes(count: oauthStateBytes)
         let state = base64URLEncode(stateBytes)
+        let nonce = base64URLEncode(try secureRandomBytes(count: oauthStateBytes))
         let oneTimeIdBytes = try secureRandomBytes(count: 16)
         let oneTimeId = base64URLEncode(oneTimeIdBytes)
         let pkce = try PKCE.generate()
@@ -30,7 +49,9 @@ public actor OAuthStateStore {
             state: state,
             verifier: pkce.verifier,
             challenge: pkce.challenge,
-            createdAt: createdAt
+            createdAt: createdAt,
+            maxAge: maxAge,
+            nonce: nonce
         )
         let encoded = try JSONEncoder().encode(bundle)
         guard let json = String(data: encoded, encoding: .utf8) else {
@@ -47,7 +68,8 @@ public actor OAuthStateStore {
             oneTimeId: oneTimeId,
             state: state,
             verifier: pkce.verifier,
-            challenge: pkce.challenge
+            challenge: pkce.challenge,
+            nonce: nonce
         )
     }
 
@@ -82,6 +104,8 @@ public struct OAuthFlowState: Sendable, Equatable {
     public let state: String
     public let verifier: String
     public let challenge: String
+    /// The `nonce` the authorization request sends (OpenID Connect Core §3.1.2.1).
+    public let nonce: String
 }
 
 public struct StoredFlow: Sendable, Equatable, Codable {
@@ -89,4 +113,12 @@ public struct StoredFlow: Sendable, Equatable, Codable {
     public let verifier: String
     public let challenge: String
     public let createdAt: Date
+    /// The `max_age` the authorization request carried, or `nil`: the code
+    /// exchange then requires the ID token's `auth_time` within it.
+    public let maxAge: Int?
+    /// The `nonce` the authorization request carried: with the `openid` scope
+    /// the code exchange requires the ID token's `nonce` claim to equal it
+    /// (OpenID Connect Core §3.1.3.7). A stored flow without one does not
+    /// decode, so it is refused like an unknown `state`.
+    public let nonce: String
 }

@@ -43,6 +43,20 @@ let signOutMaxRetryAfter: TimeInterval = 5
 /// online verification. Defense against spoofed device clocks.
 let maxAcceptableClockSkew: TimeInterval = 5 * 60
 
+/// How recent a sign-in Rakomi accepts for `max_age=0` (and `prompt=login`),
+/// in seconds: the ID token's `auth_time` is checked against this window for
+/// `maxAge: 0`.
+let maxAgeZeroWindowSeconds: Double = 300
+
+/// Clock tolerance on the ID token's `auth_time`, in seconds, both ways (older
+/// than `max_age` allows, and in the future); the time is already corrected by
+/// the server's `Date` header. Every Rakomi SDK uses the same value.
+let authTimeClockToleranceSeconds: Double = 60
+
+/// The largest `maxAge` accepted: 2^53 - 1, the largest integer every Rakomi
+/// SDK represents exactly.
+let maxAgeLimit = 9_007_199_254_740_991
+
 /// OFFLINE_STALE watchdog cycle limit (3 cycles → forced re-auth), so an
 /// unverifiable session cannot be extended indefinitely while offline.
 let offlineStaleMaxCycles: Int = 3
@@ -55,7 +69,7 @@ let pkceVerifierBytes: Int = 32
 let oauthStateBytes: Int = 32
 
 /// SDK version exposed to USER-AGENT and SBOM components.
-let rakomiSDKVersion: String = "0.7.0"
+let rakomiSDKVersion: String = "0.8.0"
 
 /// Storage namespace prefix. v1 is reserved for future migration.
 let storageNamespace: String = "rakomi.v1"

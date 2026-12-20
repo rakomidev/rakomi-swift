@@ -126,6 +126,7 @@ final class StreamFanOutTests: XCTestCase {
         case .mfaChallengeVerified: return "mfaChallengeVerified"
         case .sessionRevoked: return "sessionRevoked"
         case .userUpdated: return "userUpdated"
+        case .signInFailed: return "signInFailed"
         }
     }
 }

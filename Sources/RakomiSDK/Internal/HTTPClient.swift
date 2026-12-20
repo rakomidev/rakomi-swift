@@ -14,44 +14,196 @@ import Foundation
 ///
 /// `nil` or an empty fingerprint list means the integrator did not ask for
 /// pinning, and the session uses default trust evaluation.
+///
+/// Every session also refuses to follow a redirect of a request that carries
+/// credentials (see `RakomiSessionDelegate`).
+///
+/// `ephemeral` builds a session that keeps nothing: no URL cache, no cookies, no stored credentials. It carries
+/// requests whose URL is itself a credential (the public invitation lookup), so the URL and its answer never land
+/// in a cache on the device.
+///
+/// `protocolClasses` replaces the session's URL loading (tests only).
 func makeRakomiURLSession(
     certificateFingerprints: [String]?,
-    additionalHeaders: [String: String]? = nil
+    additionalHeaders: [String: String]? = nil,
+    protocolClasses: [AnyClass]? = nil,
+    ephemeral: Bool = false
 ) -> URLSession {
-    let config = URLSessionConfiguration.default
+    let config = ephemeral ? URLSessionConfiguration.ephemeral : URLSessionConfiguration.default
+    if ephemeral {
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+    }
     config.timeoutIntervalForRequest = 15
     config.timeoutIntervalForResource = 30
     if let additionalHeaders {
         config.httpAdditionalHeaders = additionalHeaders
     }
-
-    guard let fingerprints = certificateFingerprints, !fingerprints.isEmpty else {
-        return URLSession(configuration: config)
+    if let protocolClasses {
+        config.protocolClasses = protocolClasses
     }
-    let delegate = CertificatePinningDelegate(allowedFingerprints: fingerprints)
+
+    let pinning = certificateFingerprints.flatMap { fingerprints in
+        fingerprints.isEmpty ? nil : CertificatePinningDelegate(allowedFingerprints: fingerprints)
+    }
+    let delegate = RakomiSessionDelegate(pinning: pinning)
     return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+}
+
+/// The delegate of every session the SDK builds.
+///
+/// A redirect of a request that carries credentials is not followed: URLSession
+/// would send the same headers (an access token, a DPoP proof, the publishable
+/// key) and, on 307 or 308, the same body (a refresh token, a code, a password)
+/// to wherever the `Location` header points. The 3xx answer is returned to the
+/// caller instead, which treats it as a failed request. A request whose path
+/// is itself the credential (the public invitation lookup) is marked with
+/// `pathCredentialKey` and is not followed either; a path under
+/// `/v1/auth/org-invitations/` counts as one even without the mark. A request without
+/// credentials (a GET of a public document, such as a key set) follows
+/// redirects as usual.
+///
+/// Server-trust challenges go to the pinning delegate when pinning is set, and
+/// to URLSession's default handling otherwise.
+final class RakomiSessionDelegate: NSObject, URLSessionTaskDelegate {
+    let pinning: CertificatePinningDelegate?
+
+    init(pinning: CertificatePinningDelegate?) {
+        self.pinning = pinning
+    }
+
+    /// Header names whose value is a credential, compared case-insensitively.
+    private static let credentialHeaders: Set<String> = [
+        "authorization", "proxy-authorization", "dpop", "cookie", "x-api-key",
+    ]
+
+    /// The `URLProtocol` property that marks a request whose path carries a credential.
+    static let pathCredentialKey = "com.rakomi.sdk.path-credential"
+
+    /// Path prefixes whose next segment is a credential (an invitation token), matched without the mark too: a
+    /// request rebuilt by a `URLProtocol` or a proxy library may lose its properties, never its URL.
+    static let credentialPathPrefixes = ["/v1/auth/org-invitations/"]
+
+    /// Whether `request` carries credentials: a method other than GET or HEAD,
+    /// a body, a credential header, a path marked with `pathCredentialKey` or a
+    /// path under one of `credentialPathPrefixes`. An unknown request counts as
+    /// carrying them.
+    static func carriesCredentials(_ request: URLRequest?) -> Bool {
+        guard let request else { return true }
+        if URLProtocol.property(forKey: pathCredentialKey, in: request) != nil { return true }
+        let url = request.url
+        let encodedPath = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedPath }
+        let path = encodedPath ?? url?.path ?? ""
+        if credentialPathPrefixes.contains(where: { path.contains($0) }) { return true }
+        let method = (request.httpMethod ?? "GET").uppercased()
+        if method != "GET" && method != "HEAD" { return true }
+        if request.httpBody != nil || request.httpBodyStream != nil { return true }
+        let names = (request.allHTTPHeaderFields ?? [:]).keys
+        return names.contains { credentialHeaders.contains($0.lowercased()) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(Self.carriesCredentials(task.originalRequest) ? nil : request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let pinning else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        pinning.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+}
+
+/// Default total time of one request to an issuer or API endpoint: connect, response and body.
+let rakomiDefaultRequestTimeout: TimeInterval = 10
+
+/// Total time of a refresh-token grant. Shorter than the server's 10 s window for a lost rotation, so a
+/// retry of the same token after a timeout still lands inside it.
+let rakomiRefreshRequestTimeout: TimeInterval = 6
+
+extension URLSession {
+    /// `data(for:)` with a TOTAL deadline of `timeout` seconds (`URLRequest.timeoutInterval` only bounds idle
+    /// time, so a server that keeps trickling bytes would never trip it). A deadline that passes ends the
+    /// transfer and throws `URLError(.timedOut)`; a cancelled caller throws `URLError(.cancelled)`.
+    func data(for request: URLRequest, timeout: TimeInterval) async throws -> (Data, URLResponse) {
+        do {
+            return try await withThrowingTaskGroup(of: (Data, URLResponse)?.self) { group in
+                group.addTask { try await self.data(for: request) }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
+                    return nil
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else { throw URLError(.cancelled) }
+                if let result = first { return result }
+                throw URLError(.timedOut)
+            }
+        } catch is CancellationError {
+            throw URLError(.cancelled)
+        }
+    }
 }
 
 actor HTTPClient {
     let session: URLSession
+    /// The session of anonymous calls whose path is the credential (the invitation lookup): ephemeral, so the URL
+    /// and its answer stay out of the URL cache and no cookie is sent or stored. A session passed in (tests) is used
+    /// for both.
+    let anonymousSession: URLSession
     let baseURL: URL
     /// `nil` when the app runs without a publishable key (browser sign-in with
     /// an OAuth client only): the OAuth endpoints still work, the first-party
     /// `/v1` endpoints are refused locally.
     let publishableKey: String?
     let userAgent: String
+    /// Total time allowed to one request (connect + response + body).
+    let requestTimeout: TimeInterval
+    /// Whether this client built `session` (and so ends it on deinit).
+    private let ownsSession: Bool
+
+    /// A URLSession keeps its delegate until it is invalidated, so a session this
+    /// client built is ended with it: requests in flight finish, nothing new starts.
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+            anonymousSession.finishTasksAndInvalidate()
+        }
+    }
 
     init(
         baseURL: URL,
         publishableKey: String?,
         certificateFingerprints: [String]? = nil,
         userAgent: String = rakomiUserAgent,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        requestTimeout: TimeInterval = rakomiDefaultRequestTimeout
     ) {
+        self.requestTimeout = requestTimeout
         // `session` replaces the pinned session (tests only).
+        self.ownsSession = session == nil
         if let session {
             self.session = session
+            self.anonymousSession = session
         } else {
+            self.anonymousSession = makeRakomiURLSession(
+                certificateFingerprints: certificateFingerprints,
+                additionalHeaders: ["Accept": "application/json"],
+                ephemeral: true
+            )
             // The publishable key is set per request (`X-API-Key`), never as a
             // session header: only requests to `baseURL`'s origin carry it.
             self.session = makeRakomiURLSession(
@@ -71,9 +223,27 @@ actor HTTPClient {
         path: String,
         body: [String: Any],
         bearer: String? = nil,
+        extraHeaders: [String: String]? = nil,
         as: T.Type
     ) async throws -> T {
-        let (data, http) = try await sendRequest(method: "POST", path: path, body: body, bearer: bearer)
+        let (data, http) = try await sendRequest(
+            method: "POST",
+            path: path,
+            body: body,
+            bearer: bearer,
+            extraHeaders: extraHeaders
+        )
+        // RFC 9449 §7.1: a refused proof is a 401 with a `DPoP` challenge, not a bad credential.
+        if http.statusCode == 401, extraHeaders?["DPoP"] != nil,
+            (http.value(forHTTPHeaderField: "WWW-Authenticate") ?? "").lowercased().hasPrefix("dpop")
+        {
+            throw SdkError(
+                code: .signInFailed,
+                reason: .invalidDpopProof,
+                errorMessage: "invalid_dpop_proof",
+                httpStatus: 401
+            )
+        }
         return try decode(data, status: http.statusCode, as: T.self)
     }
 
@@ -96,7 +266,7 @@ actor HTTPClient {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, timeout: requestTimeout)
         } catch let urlError as URLError {
             throw SdkError(
                 code: .networkError,
@@ -131,12 +301,14 @@ actor HTTPClient {
     func sendForm(
         url: URL,
         fields: [String: String],
-        extraHeaders: [String: String]? = nil
+        extraHeaders: [String: String]? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         try await sendForm(
             url: url,
             pairs: fields.sorted { $0.key < $1.key }.map { ($0.key, $0.value) },
-            extraHeaders: extraHeaders
+            extraHeaders: extraHeaders,
+            timeout: timeout
         )
     }
 
@@ -145,7 +317,8 @@ actor HTTPClient {
     func sendForm(
         url: URL,
         pairs: [(String, String)],
-        extraHeaders: [String: String]? = nil
+        extraHeaders: [String: String]? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -166,7 +339,7 @@ actor HTTPClient {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, timeout: timeout ?? requestTimeout)
         } catch let urlError as URLError {
             throw SdkError(
                 code: .networkError,
@@ -184,7 +357,7 @@ actor HTTPClient {
     /// only: a discovered endpoint on another origin (a tenant's custom
     /// domain) does not get it.
     private func sameOrigin(_ a: URL, _ b: URL) -> Bool {
-        IssuerDiscovery.origin(of: a)?.lowercased() == IssuerDiscovery.origin(of: b)?.lowercased()
+        IssuerDiscovery.sameOrigin(a, b)
     }
 
     /// `application/x-www-form-urlencoded`. Every character outside the RFC 3986
@@ -220,14 +393,22 @@ actor HTTPClient {
         path: String,
         body: [String: Any]? = nil,
         bearer: String? = nil,
-        extraHeaders: [String: String]? = nil
+        extraHeaders: [String: String]? = nil,
+        query: [(String, String)] = [],
+        pathIsEncoded: Bool = false,
+        anonymous: Bool = false,
+        timeout: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         return try await sendRequest(
             method: method,
             path: path,
             body: body,
             bearer: bearer,
-            extraHeaders: extraHeaders
+            extraHeaders: extraHeaders,
+            query: query,
+            pathIsEncoded: pathIsEncoded,
+            anonymous: anonymous,
+            timeout: timeout
         )
     }
 
@@ -236,39 +417,72 @@ actor HTTPClient {
         path: String,
         body: [String: Any]?,
         bearer: String?,
-        extraHeaders: [String: String]? = nil
+        extraHeaders: [String: String]? = nil,
+        query: [(String, String)] = [],
+        pathIsEncoded: Bool = false,
+        anonymous: Bool = false,
+        timeout: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         // Every path-addressed call is a first-party `/v1` endpoint, which
         // identifies the tenant by its publishable key. Without one the request
         // cannot succeed, so it is refused here with a configuration error.
-        guard publishableKey != nil else {
+        // `anonymous` is a public call whose own path token is the credential: no key, no bearer.
+        guard anonymous || publishableKey != nil else {
             throw SdkError(
                 code: .invalidConfig,
                 reason: .notConfigured,
                 errorMessage: "publishable_key_missing"
             )
         }
-        let url = baseURL.appendingPathComponent(path.trimmingCharacters(in: ["/"]))
+        let trimmedPath = path.trimmingCharacters(in: ["/"])
+        var builtURL: URL?
+        if pathIsEncoded {
+            // `path` is already percent-encoded segment by segment: it is joined as is, never encoded again.
+            if var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+                var basePath = components.percentEncodedPath
+                if basePath.hasSuffix("/") { basePath.removeLast() }
+                components.percentEncodedPath = "\(basePath)/\(trimmedPath)"
+                builtURL = components.url
+            }
+        } else {
+            builtURL = baseURL.appendingPathComponent(trimmedPath)
+        }
+        if let base = builtURL, !query.isEmpty { builtURL = QueryEncoding.appending(query, to: base) }
+        guard let url = builtURL else {
+            throw SdkError(code: .invalidConfig, reason: .notConfigured, errorMessage: "request_url_invalid")
+        }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         // The tenant-scoped publishable key travels as `X-API-Key`, the header
         // the API reads and the one the other Rakomi SDKs send.
-        request.setValue(publishableKey, forHTTPHeaderField: "X-API-Key")
-        if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        if !anonymous { request.setValue(publishableKey, forHTTPHeaderField: "X-API-Key") }
+        if let bearer, !anonymous { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         if let extraHeaders {
             for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
         }
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         if let traceparent = TraceContext.current {
             request.setValue(traceparent, forHTTPHeaderField: "traceparent")
         }
+        if anonymous {
+            // Nothing about the call is kept: no cookie is sent or stored, no cached answer is read or written.
+            request.httpShouldHandleCookies = false
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            // The path token is the credential: a redirect would carry it to the `Location` host.
+            if let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest {
+                URLProtocol.setProperty(true, forKey: RakomiSessionDelegate.pathCredentialKey, in: mutable)
+                request = mutable as URLRequest
+            }
+        }
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            let chosen = anonymous ? anonymousSession : session
+            (data, response) = try await chosen.data(for: request, timeout: timeout ?? requestTimeout)
         } catch let urlError as URLError {
             // Transport failures used to escape as bare `URLError`s. Every caller
             // catches `SdkError` and falls through to a generic "unknown" branch,
@@ -287,7 +501,7 @@ actor HTTPClient {
         return (data, http)
     }
 
-    private func decode<T: Decodable>(_ data: Data, status: Int, as: T.Type) throws -> T {
+    func decode<T: Decodable>(_ data: Data, status: Int, as: T.Type) throws -> T {
         if (200..<300).contains(status) {
             do {
                 return try JSONDecoder().decode(T.self, from: data)
@@ -299,15 +513,51 @@ actor HTTPClient {
                 )
             }
         }
-        throw Self.mapErrorStatus(status: status, data: data)
+        // No `httpStatus` here: the sign-in, refresh and hydration paths read `httpStatus` to decide
+        // whether a failure keeps the session (`RefreshFailure.keepsSession`, `isLostAnswer`), so an error
+        // from this path keeps the shape those decisions were written for. `mapErrorStatus` (with the
+        // status, the API code and `Retry-After`) is for the authenticated API calls.
+        throw Self.classifyErrorStatus(status: status, data: data)
     }
 
     /// `/v1/*` errors are RFC 9457 `application/problem+json`: `code`/`detail` at the top level of
     /// the body, endpoint-specific extras (e.g. `next_action`) nested under `details`.
-    static func mapErrorStatus(status: Int, data: Data) -> SdkError {
+    ///
+    /// `retryAfter` is the raw `Retry-After` header; on a 429 or 503 it is parsed (RFC 9110 §10.2.3) onto
+    /// `SdkError.retryAfter`. Nothing is retried here. Used by the organizations calls only: `errorMessage` is
+    /// `organizations_http_<status>`.
+    static func mapErrorStatus(
+        status: Int,
+        data: Data,
+        retryAfter retryAfterHeader: String? = nil,
+        now: Date = Date()
+    ) -> SdkError {
+        let inner = classifyErrorStatus(status: status, data: data)
         let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let code = payload?["code"] as? String
-        let detail = payload?["detail"] as? String
+        // RFC 9457 `code` first; the legacy `{error:{code}}` envelope second.
+        let apiCode = (payload?["code"] as? String) ?? ((payload?["error"] as? [String: Any])?["code"] as? String)
+        var retryAfter = inner.retryAfter
+        if status == 429 || status == 503 {
+            retryAfter = RefreshFailure.parseRetryAfter(retryAfterHeader, now: now) ?? retryAfter
+        }
+        // The message is machine-readable, as in every Rakomi SDK: the server's `detail` is free text that may name a
+        // person, so it never reaches `errorMessage` (or a log line built from it). The API code is `apiCode`.
+        return SdkError(
+            code: inner.code,
+            reason: inner.reason,
+            errorMessage: "organizations_http_\(status)",
+            providerError: inner.providerError,
+            httpStatus: status,
+            retryAfter: retryAfter,
+            apiCode: apiCode
+        )
+    }
+
+    static func classifyErrorStatus(status: Int, data: Data) -> SdkError {
+        let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let legacy = payload?["error"] as? [String: Any]
+        let code = (payload?["code"] as? String) ?? (legacy?["code"] as? String)
+        let detail = (payload?["detail"] as? String) ?? (legacy?["message"] as? String)
         let details = payload?["details"] as? [String: Any]
         let nextAction = details?["next_action"] as? String
         if nextAction == "verify_mfa" {

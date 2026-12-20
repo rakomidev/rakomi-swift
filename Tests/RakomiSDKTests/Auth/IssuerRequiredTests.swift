@@ -182,7 +182,7 @@ private struct SignedIssuerFixture {
     /// keypair, verifiable by `JWTVerifier.verify` exactly as a real access token would be.
     func sign(iss: String, aud: String, sub: String = "user-1", expiresIn: TimeInterval = 900) -> String {
         let now = Date()
-        let header: [String: String] = ["alg": "RS256", "typ": "JWT", "kid": kid]
+        let header: [String: String] = ["alg": "RS256", "typ": "at+jwt", "kid": kid]
         let payload: [String: Any] = [
             "iss": iss,
             "aud": aud,

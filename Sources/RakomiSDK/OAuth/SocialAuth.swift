@@ -21,27 +21,40 @@ public struct SocialAuth: Sendable {
     /// `additionalAuthorizationParameters` (a key in both takes this value); a
     /// reserved key (`RakomiAuthConfiguration.reservedAuthorizationParameters`)
     /// is refused with `authorization_parameter_reserved` before any browser
-    /// opens.
-    public func signIn(provider: SocialProvider, additionalParameters: [String: String] = [:]) async {
-        await controller.emit(.loading)
+    /// opens. `authentication` is the only way to send `acr_values`, `prompt`
+    /// and `max_age`.
+    public func signIn(
+        provider: SocialProvider,
+        authentication: AuthenticationRequest? = nil,
+        additionalParameters: [String: String] = [:]
+    ) async {
+        // A sign-in started while a session is signed in (a step-up) leaves
+        // that session as it is until a new one replaces it.
+        let keepsSession = await controller.hasSignedInState()
+        if !keepsSession { await controller.emit(.loading) }
         do {
-            try await performFlow(provider: provider, additionalParameters: additionalParameters)
-        } catch let err as SdkError {
-            await controller.emit(.error(err))
-        } catch {
-            await controller.emit(
-                .error(
-                    SdkError(
-                        code: .oauthCallbackError,
-                        reason: .oauthProviderError,
-                        errorMessage: "social_unknown_error"
-                    )
-                )
+            try await performFlow(
+                provider: provider,
+                authentication: authentication,
+                additionalParameters: additionalParameters
             )
+        } catch {
+            let err =
+                error as? SdkError
+                ?? SdkError(
+                    code: .oauthCallbackError,
+                    reason: .oauthProviderError,
+                    errorMessage: "social_unknown_error"
+                )
+            await controller.reportSignInFailure(err)
         }
     }
 
-    private func performFlow(provider: SocialProvider?, additionalParameters: [String: String]) async throws {
+    private func performFlow(
+        provider: SocialProvider?,
+        authentication: AuthenticationRequest?,
+        additionalParameters: [String: String]
+    ) async throws {
         let configuration = controller.configuration
         // The SDK's own parameters are never the caller's to set or override.
         if !RakomiAuthConfiguration.allParameterNamesValid(additionalParameters) {
@@ -58,6 +71,25 @@ public struct SocialAuth: Sendable {
                 errorMessage: "authorization_parameter_reserved"
             )
         }
+        let requested = authentication ?? AuthenticationRequest()
+        guard let authenticationParameters = requested.parameters() else {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: requested.invalidReason ?? "max_age_invalid"
+            )
+        }
+        // The auth_time max_age is checked against comes in the ID token, which
+        // only the openid scope brings.
+        if authentication?.maxAge != nil,
+            !configuration.scope.split(separator: " ").contains("openid")
+        {
+            throw SdkError(
+                code: .invalidConfig,
+                reason: .notConfigured,
+                errorMessage: "max_age_requires_openid"
+            )
+        }
         guard let clientId = configuration.clientId, !clientId.isEmpty else {
             // Fail closed and say which value is missing. Starting a browser on
             // a request the server must reject is worse than not starting one.
@@ -69,13 +101,14 @@ public struct SocialAuth: Sendable {
         }
 
         let metadata = try await controller.authorizationServerMetadata()
-        let flow = try await controller.oauthStore.mint()
+        let flow = try await controller.oauthStore.mint(maxAge: authentication?.maxAge)
 
         var pairs: [(String, String)] = [
             ("response_type", "code"),
             ("client_id", clientId),
             ("redirect_uri", configuration.redirectURI.absoluteString),
             ("state", flow.state),
+            ("nonce", flow.nonce),
             ("code_challenge", flow.challenge),
             ("code_challenge_method", PKCE.challengeMethod),
             ("scope", configuration.scope),
@@ -93,9 +126,14 @@ public struct SocialAuth: Sendable {
             for key in extras.keys where key.lowercased() == name.lowercased() { extras[key] = nil }
             extras[name] = value
         }
+        for (name, value) in authenticationParameters {
+            for key in extras.keys where key.lowercased() == name.lowercased() { extras[key] = nil }
+            extras[name] = value
+        }
         pairs.append(contentsOf: extras.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
 
         guard let authURL = QueryEncoding.appending(pairs, to: metadata.authorizationEndpoint) else {
+            await spend(oneTimeId: flow.oneTimeId)
             throw SdkError(
                 code: .invalidConfig,
                 reason: .invalidCredentials,
@@ -110,12 +148,14 @@ public struct SocialAuth: Sendable {
         )
         switch result {
         case .cancelled:
+            await spend(oneTimeId: flow.oneTimeId)
             throw SdkError(
                 code: .oauthCallbackError,
                 reason: .oauthUserCancelled,
                 errorMessage: "user_cancelled"
             )
         case .failed(let err):
+            await spend(oneTimeId: flow.oneTimeId)
             throw err
         case .success(let callbackURL):
             try await processCallback(
@@ -127,27 +167,58 @@ public struct SocialAuth: Sendable {
     }
 
     /// Start a browser sign-in with no provider hint — the hosted page offers
-    /// whatever the tenant has configured.
-    public func signIn(additionalParameters: [String: String] = [:]) async {
-        await controller.emit(.loading)
+    /// whatever the tenant has configured. `authentication` and
+    /// `additionalParameters` as for `signIn(provider:authentication:additionalParameters:)`.
+    public func signIn(
+        authentication: AuthenticationRequest? = nil,
+        additionalParameters: [String: String] = [:]
+    ) async {
+        // A sign-in started while a session is signed in (a step-up) leaves
+        // that session as it is until a new one replaces it.
+        let keepsSession = await controller.hasSignedInState()
+        if !keepsSession { await controller.emit(.loading) }
         do {
-            try await performFlow(provider: nil, additionalParameters: additionalParameters)
-        } catch let err as SdkError {
-            await controller.emit(.error(err))
-        } catch {
-            await controller.emit(
-                .error(
-                    SdkError(
-                        code: .oauthCallbackError,
-                        reason: .oauthProviderError,
-                        errorMessage: "social_unknown_error"
-                    )
-                )
+            try await performFlow(
+                provider: nil,
+                authentication: authentication,
+                additionalParameters: additionalParameters
             )
+        } catch {
+            let err =
+                error as? SdkError
+                ?? SdkError(
+                    code: .oauthCallbackError,
+                    reason: .oauthProviderError,
+                    errorMessage: "social_unknown_error"
+                )
+            await controller.reportSignInFailure(err)
         }
     }
 
+    /// A flow that ends before its callback consumed it (no browser, a
+    /// cancelled or failed browser, a refused callback) spends its stored state
+    /// and PKCE verifier all the same: neither is left behind. Consuming a
+    /// spent flow again is a no-op.
+    private func spend(oneTimeId: String) async {
+        _ = await controller.oauthStore.consume(oneTimeId: oneTimeId)
+    }
+
     public func processCallback(callbackURL: URL, oneTimeId: String, expectedState: String) async throws {
+        do {
+            try await checkAndCompleteCallback(
+                callbackURL: callbackURL,
+                oneTimeId: oneTimeId,
+                expectedState: expectedState
+            )
+        } catch {
+            // A callback refused before its state was consumed (another
+            // redirect URI, an `iss` refusal) spends the flow too.
+            await spend(oneTimeId: oneTimeId)
+            throw error
+        }
+    }
+
+    private func checkAndCompleteCallback(callbackURL: URL, oneTimeId: String, expectedState: String) async throws {
         // The answer must arrive at the redirect URI this flow sent: same
         // scheme, host, port and path (the browser matches a private-use
         // callback on its scheme alone).
@@ -199,6 +270,27 @@ public struct SocialAuth: Sendable {
             )
         }
 
+        // The state is checked, and the stored state and PKCE verifier consumed
+        // (single use, constant time), before anything else the answer says, an
+        // error included (RFC 6749 §4.1.2.1 returns it on an error too): an
+        // answer to another request, or to none, is refused as a state mismatch.
+        guard let stored = await controller.oauthStore.consume(oneTimeId: oneTimeId) else {
+            throw SdkError(
+                code: .oauthCallbackError,
+                reason: .oauthStateMismatch,
+                errorMessage: "state_not_found"
+            )
+        }
+        guard let state = getter("state"),
+            constantTimeEquals(state, stored.state), constantTimeEquals(stored.state, expectedState)
+        else {
+            throw SdkError(
+                code: .oauthCallbackError,
+                reason: .oauthStateMismatch,
+                errorMessage: "state_mismatch"
+            )
+        }
+
         if let err = getter("error") {
             let reason: SdkErrorReason
             switch err {
@@ -213,27 +305,11 @@ public struct SocialAuth: Sendable {
             )
         }
 
-        guard let code = getter("code"), let state = getter("state") else {
+        guard let code = getter("code") else {
             throw SdkError(
                 code: .oauthCallbackError,
                 reason: .oauthMissingParams,
-                errorMessage: "callback_missing_code_or_state"
-            )
-        }
-
-        // Constant-time, single-use state validation.
-        guard let stored = await controller.oauthStore.consume(oneTimeId: oneTimeId) else {
-            throw SdkError(
-                code: .oauthCallbackError,
-                reason: .oauthStateMismatch,
-                errorMessage: "state_not_found"
-            )
-        }
-        if !constantTimeEquals(state, stored.state) || !constantTimeEquals(stored.state, expectedState) {
-            throw SdkError(
-                code: .oauthCallbackError,
-                reason: .oauthStateMismatch,
-                errorMessage: "state_mismatch"
+                errorMessage: "callback_missing_code"
             )
         }
 
@@ -256,12 +332,20 @@ public struct SocialAuth: Sendable {
             ("redirect_uri", configuration.redirectURI.absoluteString),
         ]
         pairs.append(contentsOf: configuration.resources.map { ("resource", $0.absoluteString) })
-        let resp = try await controller.httpClient.postForm(
+        let (resp, dpopProofSent) = try await controller.exchangeAuthorizationCode(
             url: metadata.tokenEndpoint,
-            pairs: pairs,
-            as: APITokenResponse.self
+            pairs: pairs
         )
         // The session is this client's: it refreshes at the token endpoint with this client_id.
-        try await controller.completeSignIn(from: resp, fallbackReason: .codeExchangeFailed, oauthClientId: clientId)
+        // With the openid scope the ID token is required and must carry this flow's nonce.
+        let openid = configuration.scope.split(separator: " ").contains("openid")
+        try await controller.completeSignIn(
+            from: resp,
+            fallbackReason: .codeExchangeFailed,
+            oauthClientId: clientId,
+            maxAge: stored.maxAge,
+            nonce: openid ? stored.nonce : nil,
+            dpopProofSent: dpopProofSent
+        )
     }
 }

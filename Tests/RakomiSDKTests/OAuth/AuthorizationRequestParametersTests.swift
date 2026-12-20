@@ -111,15 +111,12 @@ final class AuthorizationRequestParametersTests: XCTestCase {
     }
 
     func testAReservedParameterIsRefusedInTheConfiguration() {
-        for key in [
-            "response_type", "client_id", "Client_ID", "redirect_uri", "state", "code_challenge",
-            "code_challenge_method", "scope", "resource", "request_uri", "audience", "nonce", "id_token_hint",
-        ] {
+        for key in Array(RakomiAuthConfiguration.reservedAuthorizationParameters) + ["Client_ID", "Max_Age", "PROMPT"] {
             XCTAssertThrowsError(try configuration(extras: [key: "x"]), key) { error in
                 XCTAssertEqual((error as? SdkError)?.redactedMessage, "authorization_parameter_reserved")
             }
         }
-        XCTAssertNoThrow(try configuration(extras: ["prompt": "login", "login_hint": "a@example.test"]))
+        XCTAssertNoThrow(try configuration(extras: ["ui_locales": "pl", "login_hint": "a@example.test"]))
     }
 
     func testTheCanonicalResourceMatchesTheServersForm() {
@@ -199,23 +196,32 @@ final class AuthorizationRequestParametersTests: XCTestCase {
         let auth = RakomiAuth(
             configuration: try configuration(
                 resources: [resource],
-                extras: ["prompt": "consent", "ui_locales": "pl"]
+                extras: ["login_hint": "configured@example.test", "ui_locales": "pl"]
             ),
             adapter: adapter
         )
         await auth.controller.seedAuthorizationServerMetadata(metadata())
 
-        await auth.signInWithBrowser(additionalParameters: ["prompt": "login", "login_hint": "a@example.test"])
+        await auth.signInWithBrowser(additionalParameters: ["login_hint": "a@example.test"])
 
         let items = try queryItems(await adapter.lastBrowserURL)
         XCTAssertEqual(items.filter { $0.name == "resource" }.map(\.value), [resource.absoluteString])
-        XCTAssertEqual(items.filter { $0.name == "prompt" }.map(\.value), ["login"], "the call's value wins")
+        XCTAssertEqual(
+            items.filter { $0.name == "login_hint" }.map(\.value),
+            ["a@example.test"],
+            "the call's value wins"
+        )
         XCTAssertEqual(items.first { $0.name == "ui_locales" }?.value, "pl")
         XCTAssertEqual(items.first { $0.name == "login_hint" }?.value, "a@example.test")
-        for name in ["response_type", "client_id", "redirect_uri", "state", "code_challenge", "scope"] {
+        for name in ["response_type", "client_id", "redirect_uri", "state", "nonce", "code_challenge", "scope"] {
             XCTAssertEqual(items.filter { $0.name == name }.count, 1, name)
         }
         XCTAssertEqual(items.first { $0.name == "client_id" }?.value, "client_app")
+        // OpenID Connect Core §3.1.2.1: 32 random bytes, base64url without padding.
+        let nonce = try XCTUnwrap(items.first { $0.name == "nonce" }?.value)
+        XCTAssertEqual(nonce.count, 43)
+        XCTAssertNil(nonce.range(of: "[^A-Za-z0-9_-]", options: .regularExpression))
+        XCTAssertNotEqual(nonce, items.first { $0.name == "state" }?.value)
     }
 
     func testAReservedParameterOnTheCallIsRefusedAndNoBrowserOpens() async throws {
@@ -229,13 +235,156 @@ final class AuthorizationRequestParametersTests: XCTestCase {
 
         await auth.signInWithBrowser(additionalParameters: ["redirect_uri": "https://evil.example/cb"])
         await auth.signIn(withProvider: .google, additionalParameters: ["STATE": "fixed"])
+        // max_age (and acr_values, prompt) only through AuthenticationRequest: never sent unchecked.
+        await auth.signInWithBrowser(additionalParameters: ["max_age": "600"])
         try await Task.sleep(nanoseconds: 200_000_000)
 
         let errors = await recorder.errors
         XCTAssertEqual(
             errors.map(\.redactedMessage),
-            ["authorization_parameter_reserved", "authorization_parameter_reserved"]
+            [
+                "authorization_parameter_reserved", "authorization_parameter_reserved",
+                "authorization_parameter_reserved",
+            ]
         )
+        let launches = await adapter.browserLaunchCount
+        XCTAssertEqual(launches, 0)
+    }
+
+    // MARK: acr_values, prompt and max_age
+
+    func testTheAuthenticationRequestAddsAcrValuesPromptAndMaxAge() async throws {
+        let adapter = TestAdapter()
+        let auth = RakomiAuth(configuration: try configuration(), adapter: adapter)
+        await auth.controller.seedAuthorizationServerMetadata(metadata())
+
+        await auth.signInWithBrowser(
+            authentication: AuthenticationRequest(acrValues: ["aal2", "aal1"], prompt: "login", maxAge: 0)
+        )
+
+        let opened = await adapter.lastBrowserURL
+        let url = try XCTUnwrap(opened)
+        XCTAssertTrue(url.absoluteString.contains("acr_values=aal2%20aal1"), url.absoluteString)
+        let items = try queryItems(url)
+        XCTAssertEqual(items.filter { $0.name == "acr_values" }.map(\.value), ["aal2 aal1"])
+        XCTAssertEqual(items.filter { $0.name == "prompt" }.map(\.value), ["login"])
+        XCTAssertEqual(items.filter { $0.name == "max_age" }.map(\.value), ["0"])
+    }
+
+    func testUnsetOrEmptyAuthenticationValuesAreNotSent() async throws {
+        for authentication in [nil, AuthenticationRequest(), AuthenticationRequest(acrValues: [" "], prompt: "")] {
+            let adapter = TestAdapter()
+            let auth = RakomiAuth(configuration: try configuration(), adapter: adapter)
+            await auth.controller.seedAuthorizationServerMetadata(metadata())
+            await auth.signIn(withProvider: .google, authentication: authentication)
+            let names = Set(try queryItems(await adapter.lastBrowserURL).map(\.name))
+            XCTAssertTrue(names.isDisjoint(with: ["acr_values", "prompt", "max_age"]), "\(names)")
+        }
+    }
+
+    func testMaxAgeMustBeANonNegativeSafeInteger() {
+        XCTAssertNil(AuthenticationRequest(maxAge: -1).parameters())
+        XCTAssertNil(AuthenticationRequest(maxAge: 9_007_199_254_740_992).parameters())
+        XCTAssertNil(AuthenticationRequest(maxAge: Int.max).parameters())
+        XCTAssertEqual(
+            AuthenticationRequest(maxAge: 9_007_199_254_740_991).parameters()?["max_age"],
+            "9007199254740991"
+        )
+    }
+
+    func testMaxAgeWithoutTheOpenIdScopeIsRefusedAndNoBrowserOpens() async throws {
+        let adapter = TestAdapter()
+        let configuration = try RakomiAuthConfiguration(
+            redirectURI: redirect,
+            apiBaseURL: URL(string: "https://api.example.test")!,
+            issuer: issuer,
+            clientId: "client_app",
+            scope: "profile email"
+        )
+        let auth = RakomiAuth(configuration: configuration, adapter: adapter)
+        await auth.controller.seedAuthorizationServerMetadata(metadata())
+        let recorder = StateCollector()
+        let observer = Task { for await s in auth.authStateChanges() { await recorder.record(s) } }
+        defer { observer.cancel() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        await auth.signInWithBrowser(authentication: AuthenticationRequest(maxAge: 60))
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let errors = await recorder.errors
+        XCTAssertEqual(errors.map(\.redactedMessage), ["max_age_requires_openid"])
+        let launches = await adapter.browserLaunchCount
+        XCTAssertEqual(launches, 0)
+    }
+
+    func testANegativeMaxAgeIsRefusedAndNoBrowserOpens() async throws {
+        let adapter = TestAdapter()
+        let auth = RakomiAuth(configuration: try configuration(), adapter: adapter)
+        await auth.controller.seedAuthorizationServerMetadata(metadata())
+        let recorder = StateCollector()
+        let observer = Task { for await s in auth.authStateChanges() { await recorder.record(s) } }
+        defer { observer.cancel() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        await auth.signInWithBrowser(authentication: AuthenticationRequest(maxAge: -1))
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let errors = await recorder.errors
+        XCTAssertEqual(errors.map(\.redactedMessage), ["max_age_invalid"])
+        let launches = await adapter.browserLaunchCount
+        XCTAssertEqual(launches, 0)
+    }
+
+    func testPromptNoneCannotBeCombinedWithAnotherValue() {
+        for prompt in ["none login", "consent none", " none  select_account "] {
+            let request = AuthenticationRequest(prompt: prompt)
+            XCTAssertNil(request.parameters(), prompt)
+            XCTAssertEqual(request.invalidReason, "prompt_invalid", prompt)
+        }
+        XCTAssertEqual(AuthenticationRequest(prompt: "none").parameters()?["prompt"], "none")
+        XCTAssertEqual(AuthenticationRequest(prompt: " login   consent ").parameters()?["prompt"], "login consent")
+    }
+
+    func testValuesAreSeparatedByExactlyTheCharactersJavaScriptWhitespaceMatches() {
+        // WhiteSpace and LineTerminator of ECMAScript: what \s matches in the
+        // JavaScript and Dart SDKs.
+        let javascriptWhitespace = Set<UInt32>(
+            [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680] + Array(0x2000...0x200A)
+                + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF]
+        )
+        for code in UInt32(0)...0xFFFF {
+            guard let scalar = Unicode.Scalar(code) else { continue }
+            let c = String(Character(scalar))
+            let label = String(format: "U+%04X", code)
+            let sent = AuthenticationRequest(acrValues: ["aal2\(c)aal1"], prompt: "login\(c)consent").parameters()
+            if javascriptWhitespace.contains(code) {
+                XCTAssertEqual(sent?["prompt"], "login consent", label)
+                XCTAssertEqual(sent?["acr_values"], "aal2 aal1", label)
+            } else {
+                XCTAssertEqual(sent?["prompt"], "login\(c)consent", label)
+                XCTAssertEqual(sent?["acr_values"], "aal2\(c)aal1", label)
+            }
+        }
+        // U+FEFF separates, U+0085 does not: none with U+0085 is one unknown
+        // value, not none with another.
+        XCTAssertEqual(AuthenticationRequest(prompt: "none\u{FEFF}login").invalidReason, "prompt_invalid")
+        XCTAssertNil(AuthenticationRequest(prompt: "none\u{0085}login").invalidReason)
+    }
+
+    func testPromptNoneWithAnotherValueIsRefusedAndNoBrowserOpens() async throws {
+        let adapter = TestAdapter()
+        let auth = RakomiAuth(configuration: try configuration(), adapter: adapter)
+        await auth.controller.seedAuthorizationServerMetadata(metadata())
+        let recorder = StateCollector()
+        let observer = Task { for await s in auth.authStateChanges() { await recorder.record(s) } }
+        defer { observer.cancel() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        await auth.signInWithBrowser(authentication: AuthenticationRequest(prompt: "none login"))
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let errors = await recorder.errors
+        XCTAssertEqual(errors.map(\.redactedMessage), ["prompt_invalid"])
         let launches = await adapter.browserLaunchCount
         XCTAssertEqual(launches, 0)
     }
@@ -306,14 +455,14 @@ final class AuthorizationRequestParametersTests: XCTestCase {
 
     func testANameDifferingOnlyInCaseIsSentOnce() async throws {
         let adapter = TestAdapter()
-        let auth = RakomiAuth(configuration: try configuration(extras: ["Prompt": "consent"]), adapter: adapter)
+        let auth = RakomiAuth(configuration: try configuration(extras: ["Login_Hint": "configured"]), adapter: adapter)
         await auth.controller.seedAuthorizationServerMetadata(metadata())
 
-        await auth.signInWithBrowser(additionalParameters: ["prompt": "login"])
+        await auth.signInWithBrowser(additionalParameters: ["login_hint": "call"])
 
         let items = try queryItems(await adapter.lastBrowserURL)
-        let prompts = items.filter { $0.name.lowercased() == "prompt" }
-        XCTAssertEqual(prompts.map(\.value), ["login"])
+        let hints = items.filter { $0.name.lowercased() == "login_hint" }
+        XCTAssertEqual(hints.map(\.value), ["call"])
     }
 
     func testTheEndpointsOwnQueryIsKept() async throws {

@@ -37,12 +37,19 @@ public struct MFA: Sendable {
             // handed back — an opaque single-use token, not a database id.
             let body: [String: Any] = ["mfa_challenge_token": challengeId, "code": code]
             let httpClient = controller.httpClient
+            let dpopHeaders = try await controller.dpopSignInHeaders(path: "/v1/auth/mfa/verify-login")
             let resp = try await httpClient.post(
                 path: "/v1/auth/mfa/verify-login",
                 body: body,
+                extraHeaders: dpopHeaders,
                 as: APITokenResponse.self
             )
-            try await controller.completeSignIn(from: resp, fallbackReason: .mfaStepUpRequired, oauthClientId: nil)
+            try await controller.completeSignIn(
+                from: resp,
+                fallbackReason: .mfaStepUpRequired,
+                oauthClientId: nil,
+                dpopProofSent: dpopHeaders != nil
+            )
             await controller.emitEvent(.mfaChallengeVerified)
         } catch let err as SdkError {
             await controller.emit(.error(err))

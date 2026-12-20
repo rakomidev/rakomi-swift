@@ -39,6 +39,12 @@ private final class LifecycleURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var refusedRevocation: String?
     /// When set, a JWKS answer waits for it (a token verification in progress).
     nonisolated(unsafe) static var jwksGate: DispatchSemaphore?
+    /// The body of the device-code token answer (`/v1/auth/oauth/device/token`), when set.
+    nonisolated(unsafe) static var deviceTokenAnswer: Data?
+    /// When set, the JWKS answers 503 (the signing keys cannot be fetched).
+    nonisolated(unsafe) static var jwksDown = false
+    /// The `Authorization` and `DPoP` headers of every `/v1/auth/logout` request.
+    nonisolated(unsafe) private static var logouts: [(authorization: String?, dpop: String?)] = []
 
     static func reset(jwks: Data, timeline: Timeline) {
         lock.lock()
@@ -47,7 +53,16 @@ private final class LifecycleURLProtocol: URLProtocol {
         seen = []
         refusedRevocation = nil
         jwksGate = nil
+        deviceTokenAnswer = nil
+        jwksDown = false
+        logouts = []
         lock.unlock()
+    }
+
+    static func logoutHeaders() -> [(authorization: String?, dpop: String?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return logouts
     }
 
     static func refuseRevocation(of token: String) {
@@ -72,18 +87,27 @@ private final class LifecycleURLProtocol: URLProtocol {
         let refused =
             url.path == "/oauth/revoke"
             && Self.refusedRevocation.map { body.contains("token=\($0)") } == true
+        let keysDown = url.path.hasSuffix("jwks.json") && Self.jwksDown
         Self.lock.unlock()
         guard
             let response = HTTPURLResponse(
                 url: url,
-                statusCode: refused ? 400 : 200,
+                statusCode: keysDown ? 503 : refused ? 400 : 200,
                 httpVersion: "HTTP/1.1",
                 headerFields: [:]
             )
         else { return }
         Self.lock.lock()
         Self.seen.append((url.path, body))
-        let payload = url.path.hasSuffix("jwks.json") ? Self.jwks : Data("{}".utf8)
+        if url.path == "/v1/auth/logout" {
+            Self.logouts.append(
+                (request.value(forHTTPHeaderField: "Authorization"), request.value(forHTTPHeaderField: "DPoP"))
+            )
+        }
+        let payload =
+            url.path.hasSuffix("jwks.json")
+            ? Self.jwks
+            : url.path == "/v1/auth/oauth/device/token" ? (Self.deviceTokenAnswer ?? Data("{}".utf8)) : Data("{}".utf8)
         let timeline = Self.timeline
         let gate = url.path.hasSuffix("jwks.json") ? Self.jwksGate : nil
         Self.lock.unlock()
@@ -151,7 +175,9 @@ private actor TimelineAdapter: RakomiNativeAdapter {
     private var readGate: CheckedContinuation<Void, Never>?
     func holdRefreshRead(after reads: Int) { refreshReadsBeforeHold = reads }
     func isHoldingRead() -> Bool { readGate != nil }
+    /// Also cancels a hold not reached yet, so a read that arrives late is never held forever.
     func releaseRead() {
+        refreshReadsBeforeHold = nil
         readGate?.resume()
         readGate = nil
     }
@@ -504,6 +530,55 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         XCTAssertTrue(LifecycleURLProtocol.requests("/oauth/revoke").isEmpty, "a first-party session has no client")
     }
 
+    func testHydrationWhoseSigningKeysCannotBeFetchedKeepsTheSessionAndEndsNothing() async throws {
+        let f = try Fixtures.load()
+        for clientSession in [true, false] {
+            let transport = GatedRefreshTransport(
+                answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+                holds: false
+            )
+            let h = try await harness(f, clientSession: clientSession, transport: transport)
+            LifecycleURLProtocol.jwksDown = true
+
+            await h.controller.hydrate()
+
+            let presented = await transport.presented
+            XCTAssertEqual(presented, ["rt_stored"], "substrate: hydration refreshed once")
+            // An end started without waiting has had time to go out.
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(LifecycleURLProtocol.requests("/oauth/revoke"), [], "client \(clientSession)")
+            XCTAssertEqual(LifecycleURLProtocol.requests("/v1/auth/logout"), [], "client \(clientSession)")
+            let stored = await h.adapter.storageRead(key: h.refreshKey)
+            XCTAssertEqual(stored, "rt_rotated", "client \(clientSession)")
+            let state = await h.controller.currentState()
+            guard case .error(let err) = state else {
+                return XCTFail("expected an error state, got \(state)")
+            }
+            XCTAssertEqual(err.code, .networkError)
+        }
+    }
+
+    func testARefreshWhoseSigningKeysCannotBeFetchedThrowsANetworkErrorAndEndsNothing() async throws {
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: false
+        )
+        let h = try await harness(f, transport: transport)
+        LifecycleURLProtocol.jwksDown = true
+        do {
+            _ = try await h.controller.refresh(force: true)
+            XCTFail("a refresh whose keys cannot be fetched must fail")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.code, .networkError, "\(err)")
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(LifecycleURLProtocol.requests("/oauth/revoke"), [])
+        XCTAssertEqual(LifecycleURLProtocol.requests("/v1/auth/logout"), [])
+        let stored = await h.adapter.storageRead(key: h.refreshKey)
+        XCTAssertEqual(stored, "rt_rotated")
+    }
+
     // MARK: (4) A refresh that outlives its session
 
     /// Until the sign-out has started (its epoch moved), deterministically.
@@ -554,6 +629,39 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
         XCTAssertTrue(revoked.contains { $0.contains("token=rt_stored") }, "sign-out revoked nothing: \(revoked)")
         XCTAssertTrue(revoked.contains { $0.contains("token=rt_rotated") }, "rotated token not revoked: \(revoked)")
+        XCTAssertTrue(
+            revoked.contains { $0.contains("token=\(f.happy)") && $0.contains("token_type_hint=access_token") },
+            "the new access token was not revoked: \(revoked)"
+        )
+    }
+
+    func testABoundFirstPartySessionLogsOutWithAProofThatCarriesItsAccessTokenHash() async throws {
+        // The server checks a bound access token against the proof's `ath` (RFC 9449 §4.2) and refuses a
+        // proof without it, so a bound session's logout without `ath` was refused.
+        let f = try Fixtures.load()
+        let transport = GatedRefreshTransport(
+            answer: f.tokenAnswer(accessToken: f.happy, refreshToken: "rt_rotated"),
+            holds: false
+        )
+        let h = try await harness(f, clientSession: false, transport: transport)
+        try await h.controller.enableDpop(prover: CryptoKitDpopProver())
+        _ = try await h.controller.refresh(force: true)
+        await h.controller.observeDpopTokenType("DPoP", attachedProof: true)
+
+        _ = await h.controller.signOut(endBrowserSession: false)
+
+        let logouts = LifecycleURLProtocol.logoutHeaders()
+        XCTAssertEqual(logouts.count, 1)
+        XCTAssertEqual(logouts.first?.authorization, "DPoP \(f.happy)")
+        let proof = try XCTUnwrap(logouts.first?.dpop)
+        let parts = proof.split(separator: ".").map(String.init)
+        XCTAssertEqual(parts.count, 3)
+        let payload = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: XCTUnwrap(base64URLDecode(parts[1]))) as? [String: Any]
+        )
+        // base64url(SHA-256(access token)), computed outside the SDK (hashlib) for the fixture token.
+        XCTAssertEqual(payload["ath"] as? String, "UIeAz4oX6MBAjNQbCABXYs9j2shINQ5jorYu07Yx1e8")
+        XCTAssertEqual(payload["htm"] as? String, "POST")
     }
 
     func testAFirstPartyRefreshInFlightAcrossSignOutLogsOutWithTheNewAccessToken() async throws {
@@ -817,6 +925,161 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         XCTAssertTrue(revoked.contains { $0.contains("token=rt_new") }, "the issued token was not revoked: \(revoked)")
     }
 
+    func testASignOutWhileASignInWithoutARefreshTokenVerifiesRevokesItsAccessToken() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f, storedRefresh: "rt_old")
+        let gate = DispatchSemaphore(value: 0)
+        LifecycleURLProtocol.jwksGate = gate
+        let controller = h.controller
+        let signIn = Task { () -> Error? in
+            do {
+                try await controller.completeSignIn(
+                    accessToken: f.happy,
+                    refreshToken: nil,
+                    expiresIn: 900,
+                    oauthClientId: f.audience
+                )
+                return nil
+            } catch {
+                return error
+            }
+        }
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/.well-known/jwks.json").isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        _ = await controller.signOut(endBrowserSession: false)
+        gate.signal()
+        let error = await signIn.value
+
+        XCTAssertEqual((error as? SdkError)?.errorMessage, "session_ended_during_sign_in")
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertTrue(
+            revoked.contains { $0.contains("token=\(f.happy)") && $0.contains("token_type_hint=access_token") },
+            "the issued access token was not revoked: \(revoked)"
+        )
+    }
+
+    func testASignInWhoseSigningKeysCannotBeFetchedFailsAsANetworkErrorAndEndsNothing() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f)
+        LifecycleURLProtocol.jwksDown = true
+        for clientId in [f.audience, nil] as [String?] {
+            do {
+                try await h.controller.completeSignIn(
+                    accessToken: f.happy,
+                    refreshToken: "rt_keys_down",
+                    expiresIn: 900,
+                    oauthClientId: clientId
+                )
+                XCTFail("a sign-in whose keys cannot be fetched must fail")
+            } catch let err as SdkError {
+                XCTAssertEqual(err.code, .networkError, "\(err)")
+            }
+        }
+        // An end started without waiting has had time to go out.
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(LifecycleURLProtocol.requests("/oauth/revoke"), [])
+        XCTAssertEqual(LifecycleURLProtocol.requests("/v1/auth/logout"), [])
+    }
+
+    func testAnUnreadableTokenAnswerRevokesItsRefreshAndItsAccessToken() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f)
+        let body = #"{"access_token":"\#(f.happy)","refresh_token":"rt_unreadable","token_type":"Bearer"}"#
+        let response = try JSONDecoder().decode(APITokenResponse.self, from: Data(body.utf8))
+        do {
+            try await h.controller.completeSignIn(
+                from: response,
+                fallbackReason: .signInFailed,
+                oauthClientId: f.audience
+            )
+            XCTFail("an answer without expires_in must fail")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.errorMessage, "token_response_incomplete")
+        }
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/oauth/revoke").count < 2 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertTrue(revoked.contains { $0.contains("token=rt_unreadable") }, "\(revoked)")
+        XCTAssertTrue(
+            revoked.contains { $0.contains("token=\(f.happy)") && $0.contains("token_type_hint=access_token") },
+            "\(revoked)"
+        )
+    }
+
+    func testAnUnreadableDeviceCodeAnswerLogsItsSessionOut() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f)
+        LifecycleURLProtocol.deviceTokenAnswer = Data(
+            #"{"access_token":"\#(f.happy)","refresh_token":"rt_device","token_type":"Bearer"}"#.utf8
+        )
+        let start = try JSONDecoder().decode(
+            DeviceAuthorizationStart.self,
+            from: Data(
+                #"{"device_code":"d","user_code":"u","verification_uri":"https://r.test/d","expires_in":60,"interval":0}"#
+                    .utf8
+            )
+        )
+        await DeviceCode(controller: h.controller).poll(start: start, publishableKey: "pk_test")
+        XCTAssertEqual(LifecycleURLProtocol.requests("/v1/auth/logout").count, 1)
+    }
+
+    func testAFirstPartyUnreadableAnswerAndRefusalLogTheSessionOut() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f, clientSession: false)
+        let body = #"{"access_token":"\#(f.happy)","token_type":"Bearer"}"#
+        let response = try JSONDecoder().decode(APITokenResponse.self, from: Data(body.utf8))
+        do {
+            try await h.controller.completeSignIn(from: response, fallbackReason: .signInFailed, oauthClientId: nil)
+            XCTFail("an answer without expires_in must fail")
+        } catch {}
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/v1/auth/logout").isEmpty {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(LifecycleURLProtocol.requests("/v1/auth/logout").count, 1)
+        do {
+            try await h.controller.completeSignIn(
+                accessToken: f.happy,
+                refreshToken: "rt_first_party",
+                expiresIn: 900,
+                oauthClientId: nil,
+                idToken: nil,
+                maxAge: 60
+            )
+            XCTFail("a maxAge sign-in without an ID token must fail")
+        } catch {}
+        for _ in 0..<500 where LifecycleURLProtocol.requests("/v1/auth/logout").count < 2 {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertEqual(LifecycleURLProtocol.requests("/v1/auth/logout").count, 2)
+        XCTAssertTrue(LifecycleURLProtocol.requests("/oauth/revoke").isEmpty)
+    }
+
+    func testAnEmptyRefreshTokenCountsAsNoneWhenARefusedSignInEndsItsTokens() async throws {
+        let f = try Fixtures.load()
+        let h = try await harness(f)
+        do {
+            try await h.controller.completeSignIn(
+                accessToken: f.happy,
+                refreshToken: "",
+                expiresIn: 900,
+                oauthClientId: f.audience,
+                idToken: nil,
+                maxAge: 60
+            )
+            XCTFail("a maxAge sign-in without an ID token must fail")
+        } catch let err as SdkError {
+            XCTAssertEqual(err.errorMessage, "id_token_missing")
+        }
+        let revoked = LifecycleURLProtocol.requests("/oauth/revoke")
+        XCTAssertFalse(revoked.contains { $0.contains("token=&") || $0.hasSuffix("token=") }, "\(revoked)")
+        XCTAssertTrue(
+            revoked.contains { $0.contains("token=\(f.happy)") && $0.contains("token_type_hint=access_token") },
+            "\(revoked)"
+        )
+    }
+
     func testThePreviousSessionEndingOnItsOwnRefreshWhileTheSignInVerifiesDoesNotRefuseTheSignIn() async throws {
         let f = try Fixtures.load()
         let refused = DpopRefreshHTTPResult(
@@ -960,7 +1223,7 @@ final class SignOutTokenLifecycleTests: XCTestCase {
         // Hold the end's read of the stored session (the refresh's own read is the first).
         await h.adapter.holdRefreshRead(after: 1)
         let hydration = Task { await controller.hydrate() }
-        for _ in 0..<500 where !(await h.adapter.isHoldingRead()) {
+        for _ in 0..<2500 where !(await h.adapter.isHoldingRead()) {
             try await Task.sleep(nanoseconds: 2_000_000)
         }
         let holding = await h.adapter.isHoldingRead()
