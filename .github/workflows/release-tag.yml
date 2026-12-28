@@ -2,8 +2,8 @@ name: Release tag (after a verified release pull request)
 
 # Runs on every push to main and acts only on the merge commit of a release pull request: a `release/...`
 # branch of this repository, opened by an allow-listed release App, merged with a merge commit. It proves
-# that the merged source equals the source re-derived from the reviewed upstream revision, then creates the
-# annotated release tag that release.yml releases from.
+# that the merged source equals the source re-derived from the reviewed upstream revision and that the tests
+# of the reviewed head are green, then creates the annotated release tag that release.yml releases from.
 #
 # Trigger: `push` to main, not `pull_request: closed`. A pull_request run executes the pull request's own
 # copy of this file on refs/pull/<n>/merge, which the `release-tag` environment (main only) refuses; a push
@@ -159,8 +159,29 @@ jobs:
 
           PUBLIC_ROOT="${GITHUB_WORKSPACE}" SOURCE_ROOT="${SRC}" node .github/scripts/verify-source-equality.mjs
 
+  # The tag is the release, so it is created only after the tests of the exact commit it will name are green.
+  # A red, cancelled or skipped run of this job leaves the tag job skipped. No secret and no environment here.
+  test:
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.gate.outputs.head_sha }}
+          persist-credentials: false
+
+      - name: Build (debug, warnings as errors)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test
+        run: swift test
+
   tag:
-    needs: [gate, verify]
+    needs: [gate, verify, test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-tag
